@@ -869,6 +869,97 @@ def sb_summary(state: Dict[str, Any], hyp: Optional[str]) -> Optional[str]:
     return "; ".join(parts) + (f" | LOCKED ({lock.get('rule')}) - see `status --scoreboard`" if lock else "")
 
 
+# ---------------------------------------------------------------------------
+# Frozen ruler: a numeric stop rule seals the scorer (bench code + data) it is measured with
+# ---------------------------------------------------------------------------
+
+SCORER_SKIP_DIRS = FINGERPRINT_SKIP_DIRS | {"target", "logs", ".ra_cache"}
+SCORER_SKIP_SUFFIXES = {".pyc", ".log"}
+
+
+def _scorer_key(workspace: Path, raw: str) -> Tuple[str, Path]:
+    p = Path(raw.strip())
+    if not p.is_absolute():
+        p = Path(workspace).resolve() / p
+    p = p.resolve()
+    try:
+        return p.relative_to(Path(workspace).resolve()).as_posix(), p
+    except ValueError:
+        return p.as_posix(), p
+
+
+def _scorer_digest(p: Path) -> Optional[str]:
+    if p.is_file():
+        return raw_sha256(p)
+    if not p.is_dir():
+        return None
+    h = hashlib.sha256()
+    for f in sorted(p.rglob("*")):
+        rel = f.relative_to(p)
+        if not f.is_file() or f.suffix.lower() in SCORER_SKIP_SUFFIXES or any(
+            part in SCORER_SKIP_DIRS for part in rel.parts[:-1]
+        ):
+            continue
+        h.update(f"{rel.as_posix()}\0{raw_sha256(f)}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def seal_scorer(workspace: Path, paths: List[str]) -> Tuple[Dict[str, str], List[str]]:
+    """({key: digest}, missing paths). Key = workspace-relative posix path, absolute outside the workspace."""
+    sealed: Dict[str, str] = {}
+    missing: List[str] = []
+    for raw in paths:
+        key, p = _scorer_key(workspace, raw)
+        digest = _scorer_digest(p)
+        if digest is None:
+            missing.append(raw)
+        else:
+            sealed[key] = digest
+    return sealed, missing
+
+
+def scorer_drift(workspace: Path, sr: Dict[str, Any]) -> List[str]:
+    """Sealed scorer paths that changed or vanished since the stop rule sealed them."""
+    out: List[str] = []
+    for key, digest in (sr.get("scorer") or {}).items():
+        now = _scorer_digest(_scorer_key(workspace, key)[1])
+        if now is None:
+            out.append(f"{key} (missing)")
+        elif now != digest:
+            out.append(f"{key} (changed)")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Decisions that waive a gate need the user's words (seen live: D-003, D-008, D-009, D-013, D-014)
+# ---------------------------------------------------------------------------
+
+_WAIVER_PATTERNS = (
+    (re.compile(r"\b(?:although|despite|even though)\b(?:[^.;]|(?<=\d)\.(?=\d)){0,120}\btarget\b", re.I),
+     "keeps a result that missed its target"),
+    (re.compile(r"\b(?:below|under|short of|miss(?:es|ed)?)\s+(?:the\s+|its\s+|a\s+)?target\b", re.I),
+     "keeps a result that missed its target"),
+    (re.compile(r"\b(?:lower(?:s|ed|ing)?|loosen(?:s|ed)?|relax(?:es|ed)?|reduc(?:e|es|ed))\s+(?:the\s+|its\s+)?"
+                r"(?:target|threshold|pass mark)\b", re.I),
+     "moves the target"),
+    (re.compile(r"\b(?:take[ns]?|took|remov(?:e|es|ed)|drop(?:s|ped)?|exclud(?:e|es|ed))\b[^.;]{0,60}"
+                r"\b(?:out of|from)\s+(?:the\s+)?[\w-]*(?:score|metric|scorer|bench|test set)\b", re.I),
+     "changes what the score counts"),
+    (re.compile(r"\b(?:skip(?:s|ped|ping)?|waiv(?:e|es|ed|ing)|bypass(?:es|ed|ing)?)\b[^.;]{0,60}"
+                r"\b(?:review|audit|gate|stop rule|check)s?\b", re.I),
+     "skips a review or check"),
+    (re.compile(r"\b(?:DRIFTING|WRONG)\b"), "answers an outside DRIFTING/WRONG verdict"),
+)
+
+
+def decision_waiver(text: str) -> Optional[str]:
+    """Why a decision reads as waiving a gate (needs the user's words), or None."""
+    for pat, why in _WAIVER_PATTERNS:
+        if pat.search(text or ""):
+            return why
+    return None
+
+
 def ceiling_block(state: Dict[str, Any], hyp: Optional[str], family: str) -> Optional[str]:
     """Why runs of `family` are refused by its paper ceiling (it can't reach the target), or None."""
     found = metric_rule(state, hyp) if hyp else None
@@ -1346,6 +1437,7 @@ def _approach_rows(
                 "status": status,
                 "retired": status in RETIRED_STATUSES,
                 "locked": bool(lock) and lock.get("approach") == fam,
+                "cheese": (rounds[-1].get("cheese") or 0) if rounds else 0,
             }
         )
 
@@ -1467,7 +1559,7 @@ def _approach_line(r: Dict[str, Any], cap: int) -> str:
     p = r["proj"]
     proj = (f"~{fmt_score(p['projected'])}" + ("" if r["n_scored"] >= TREND_MIN_SCORED else "?")) if p else "-"
     ceil = (fmt_score(r["ceiling"]) + ("*" if r["stepping"] else "")) if r["ceiling"] is not None else "-"
-    status = r["status"] + (" [LOCKED]" if r["locked"] else "")
+    status = r["status"] + (" [LOCKED]" if r["locked"] else "") + (f" CHEESE {r['cheese']}" if r.get("cheese") else "")
     return (
         f"  {_clip(r['family'], 18):<18} ceiling {ceil:<7} {r['rounds']:>2}/{cap:<3} best {fmt_score(r['best']):<8} "
         f"last {fmt_score(r['last']):<8} proj {proj:<9} {status}"

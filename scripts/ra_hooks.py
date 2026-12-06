@@ -28,7 +28,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import sys
 import time
 from pathlib import Path
@@ -158,33 +157,95 @@ def manager_may_edit(rel: str) -> bool:
     return first in MANAGER_DIRS or suffix in MANAGER_SUFFIXES
 
 
-_SEG_SPLIT = re.compile(r"\s*(?:\|\||&&|[;|\n])\s*")
-_REDIRECT = re.compile(r"(?<![<>&\d])\d?>{1,2}\s*([^\s;|&<>]+)")
-_PS_TARGET = re.compile(r"-(?:Path|FilePath|LiteralPath|Destination)\s+(\S+)", re.IGNORECASE)
-_LEADING_VAR = re.compile(r"^\$(?:\{\w+\}|\w+)/")
+_PS_TARGET_PARAMS = {"-path", "-filepath", "-literalpath", "-destination"}
+# PowerShell write cmdlets: switches take no value; every other named parameter does.
+_PS_SWITCHES = {"-force", "-nonewline", "-append", "-noclobber", "-passthru", "-whatif", "-confirm", "-asbytestream",
+                "-recurse", "-container"}
+_PS_WRITERS = {"set-content", "sc", "add-content", "ac", "out-file"}
+_PS_COPIERS = {"copy-item", "cpi", "copy", "move-item", "mi", "move"}
+_LEADING_VAR = re.compile(r"^\$(?:\{\w+\}|\w+)[/\\]")
+_NULL_TARGETS = {"/dev/null", "$null", "nul"}
+
+
+def _redirect_targets(seg: str) -> List[str]:
+    """`>` / `>>` targets outside quotes. `>=`, `->`, `=>`, `>&2` and `>(cmd)` are not file writes."""
+    out, quote, i, n = [], "", 0, len(seg)
+    while i < n:
+        ch = seg[i]
+        if quote:
+            quote = "" if ch == quote else quote
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            i += 1
+            continue
+        if ch != ">" or (i and seg[i - 1] in "-=>"):
+            i += 1
+            continue
+        j = i + 1
+        if j < n and seg[j] in ">|":
+            j += 1
+        if j < n and seg[j] in "=&(":
+            i = j + 1
+            continue
+        while j < n and seg[j] in " \t":
+            j += 1
+        tok, q = [], ""
+        while j < n:
+            c = seg[j]
+            if q:
+                if c == q:
+                    q = ""
+                else:
+                    tok.append(c)
+            elif c in "\"'":
+                q = c
+            elif c.isspace() or c in ";|&<>":
+                break
+            else:
+                tok.append(c)
+            j += 1
+        if tok:
+            out.append("".join(tok))
+        i = j
+    return out
+
+
+def _ps_operands(args: List[str]) -> List[str]:
+    """Positional operands of a PowerShell cmdlet call, named parameter values dropped."""
+    plain, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("-") and len(a) > 1 and not a[1].isdigit():
+            skip = a.lower() not in _PS_SWITCHES and ":" not in a
+        else:
+            plain.append(a)
+    return plain
+
+
+def _ps_named(args: List[str], names: set) -> Optional[str]:
+    for k, a in enumerate(args[:-1]):
+        if a.lower() in names:
+            return args[k + 1]
+    return None
 
 
 def bash_write_targets(command: str) -> List[str]:
-    """Files a shell command writes, as far as a regex can tell: redirects, tee, sed -i, cp/mv/install,
-    Set-Content/Out-File. Heredoc bodies are skipped. Misses fail open; a false block is the bug to avoid."""
-    if "<<" in command:
-        command = command.split("\n", 1)[0]
+    """Files a shell command writes, as far as a parser can tell: redirects, tee, sed -i, cp/mv/install,
+    Set-Content/Out-File/Copy-Item. Quotes and heredoc bodies are skipped. Misses fail open; a false block is the bug."""
     out: List[str] = []
-    for seg in _SEG_SPLIT.split(command):
-        if not seg.strip():
-            continue
-        out += [m.group(1) for m in _REDIRECT.finditer(seg) if m.group(1) not in ("/dev/null", "$null")]
-        try:
-            toks = shlex.split(seg, posix=True)
-        except ValueError:
-            toks = seg.split()
+    for seg in _split_segments(_strip_heredocs(command)):
+        out += _redirect_targets(seg)
+        toks = _tokens(seg)
         while toks and re.match(r"^\w+=", toks[0]):
             toks.pop(0)
         if toks and toks[0] in ("sudo", "command", "exec", "time"):
             toks.pop(0)
         if not toks:
             continue
-        cmd = os.path.basename(toks[0]).lower()
+        cmd = _cli_name(toks[0])
         args = toks[1:]
         plain = [a for a in args if not a.startswith("-")]
         if cmd == "tee":
@@ -198,18 +259,25 @@ def bash_write_targets(command: str) -> List[str]:
         elif cmd in ("cp", "mv", "install"):
             if len(plain) >= 2:
                 out.append(plain[-1])
-        elif cmd in ("set-content", "out-file", "add-content", "copy-item", "move-item"):
-            m = _PS_TARGET.search(seg)
-            if m:
-                out.append(m.group(1))
-            elif plain:
-                out.append(plain[-1])
+        elif cmd in _PS_WRITERS:
+            named = _ps_named(args, _PS_TARGET_PARAMS)
+            ops = _ps_operands(args)
+            if named or ops:
+                out.append(named or ops[0])
+        elif cmd in _PS_COPIERS:
+            named = _ps_named(args, {"-destination"})
+            ops = _ps_operands(args)
+            if named or len(ops) >= 2:
+                out.append(named or ops[-1])
     cleaned: List[str] = []
     for t in out:
         t = t.strip("'\"")
-        if not t or t.startswith(("$(", "`")):
+        if not t or t.startswith(("$(", "`")) or t.lower() in _NULL_TARGETS:
             continue
-        cleaned.append(_LEADING_VAR.sub("", t))  # "$W/src/x.py" -> "src/x.py" (judged relative to the workspace)
+        t = _LEADING_VAR.sub("", t)  # "$W/src/x.py" -> "src/x.py" (judged relative to the workspace)
+        if "$" in t:
+            continue  # an unresolved variable: unknown target, fail open
+        cleaned.append(t)
     return cleaned
 
 

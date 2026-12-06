@@ -26,6 +26,10 @@ from ra_common import (  # noqa: E402
     DEFAULT_MAX_ROUNDS_PER_APPROACH,
     DIRECTIVES_HEADER,
     FAMILY_RE,
+    brick_status,
+    decision_waiver,
+    scorer_drift,
+    seal_scorer,
     HASH_ALGO,
     RETIRED_STATUSES,
     approach_key,
@@ -1059,8 +1063,11 @@ def has_reusable_context_snapshot(rdir: Path) -> bool:
     )
 
 
-def verify_subagent_fork_and_baton(rdir: Path) -> List[str]:
+def verify_subagent_fork_and_baton(rdir: Path, state: Optional[Dict[str, Any]] = None) -> List[str]:
     issues: List[str] = []
+    # A worker dispatched with the native sub-agent tool and reviewed in a meeting is delegation too.
+    if any(r.get("workers") for r in ((state or {}).get("lab") or {}).get("reviews") or []):
+        return issues
     reg = load_context_snapshot_registry(rdir)
     if not reg:
         issues.append(
@@ -1098,6 +1105,30 @@ def cmd_new_hypothesis(args: argparse.Namespace) -> None:
     ts = now_iso()
     fals_count = state.get("consecutive_falsifications", 0)
     approval = (args.user_approved or "").strip()
+    approved = bool(approval) and reason_problem(approval, "--user-approved", min_len=10) is None
+    hyp_id = sanitize_token(args.id).upper()
+    slug = sanitize_token(args.slug.strip().lower().replace(" ", "_"))
+    if not hyp_id or not slug:
+        gate_error("[RA GATE] ERROR: `--id` and `--slug` need at least one character from [A-Za-z0-9_-].")
+    full_id = f"{hyp_id}_{slug}"
+    open_hyp = state.get("active_hypothesis")
+    rerun = open_hyp == full_id
+    if open_hyp and not rerun and not approved:
+        # A live run (12-05): 12 of 13 hypotheses were left open; leaving cost nothing, so every lock reset.
+        stage = state.get("current_stage", "")
+        way_out = (
+            "graduate it with the user's sign-off (`ra_gate.py graduate`)"
+            if stage == "STAGE_7_GRADUATION_REVIEW"
+            else "conclude it: `ra_gate.py conclude --verdict FALSIFIED ...` (counts toward the 5-fail stop), "
+            "or walk it through the stages to PROVEN"
+        )
+        gate_error(
+            f"[RA GATE] BLOCKED: `{open_hyp}` is still open ({stage}). One hypothesis at a time.\n"
+            f"          First {way_out}.\n"
+            "          A new name, a new bench or a new version of the same idea is not a way out.\n"
+            "          Parking it needs the user's own words: `new-hypothesis ... --user-approved \"<what they said>\"`.",
+            1,
+        )
     if fals_count >= 5:
         problem = reason_problem(approval, "--user-approved", min_len=10)
         if problem:
@@ -1109,14 +1140,31 @@ def cmd_new_hypothesis(args: argparse.Namespace) -> None:
                 1,
             )
 
-    hyp_id = sanitize_token(args.id).upper()
-    slug = sanitize_token(args.slug.strip().lower().replace(" ", "_"))
-    if not hyp_id or not slug:
-        gate_error("[RA GATE] ERROR: `--id` and `--slug` need at least one character from [A-Za-z0-9_-].")
-    full_id = f"{hyp_id}_{slug}"
+    brick = brick_status(workspace)
+    brick_ok = args.brick or approved or state.get("brick_hypothesis") == full_id
+    if "NOT BUILT" in brick.upper() and not brick_ok:
+        gate_error(
+            f"[RA GATE] BLOCKED: research/INVENTORY.md says the brick is NOT BUILT (\"{_table_cell(brick)[:120]}\").\n"
+            "          While it is, the next hypothesis IS the brick: the crudest end-to-end version that runs.\n"
+            "          Open it with `new-hypothesis ... --brick`. Working on one part first needs the user's words:\n"
+            "          `new-hypothesis ... --user-approved \"<what they said>\"`.",
+            1,
+        )
     if full_id != f"{args.id.strip().upper()}_{args.slug.strip().lower().replace(' ', '_')}":
         print(f"[RA GATE] NOTE: id/slug sanitised to `{full_id}` (only [A-Za-z0-9_-] allowed).", file=sys.stderr)
     parent_id = sanitize_token(args.parent or "") or "NONE"
+    if open_hyp and not rerun:
+        state.setdefault("parked_hypotheses", []).append(
+            {"hypothesis": open_hyp, "at": ts, "stage": state.get("current_stage"), "user_approved": approval,
+             "for": full_id}
+        )
+        append_lab_log_row(
+            rdir, ts, f"| `{open_hyp}` | `-` | `{agent_id}` | `PARKED` | User: \"{_table_cell(approval)}\" | `-` |"
+        )
+    if args.brick:
+        state["brick_hypothesis"] = full_id
+    elif "NOT BUILT" in brick.upper() and approved and state.get("brick_hypothesis") != full_id:
+        state.setdefault("brick_waivers", {})[full_id] = approval
 
     hyp_dir = safe_research_path(rdir, "hypotheses", full_id)
     sandbox_dir = safe_research_path(rdir, "sandbox", full_id)
@@ -1156,13 +1204,20 @@ def cmd_new_hypothesis(args: argparse.Namespace) -> None:
     )
 
     lab_log = rdir / "LAB_LOG.md"
-    if lab_log.exists():
+    if lab_log.exists() and not rerun:
         with lab_log.open("a", encoding="utf-8") as f:
             f.write(
                 f"| `{ts}` | `{hyp_id}` | `{parent_id}` | `{agent_id}` | `{next_stage}` "
                 f"| Initialized `{full_id}` | `hypotheses/{full_id}/REPORT.md` |\n"
             )
 
+    if rerun:
+        # Re-running the open hypothesis (e.g. to add --brick) keeps its stage and audits.
+        save_state(workspace, state)
+        print(f"[RA GATE] `{full_id}` is already the open hypothesis ({state.get('current_stage')})."
+              + (" Marked as the brick." if args.brick else ""))
+        print_context_refresh(workspace, state)
+        return
     state["current_stage"] = next_stage
     state["active_hypothesis"] = full_id
     state["cheese_audit_passed"] = False
@@ -1217,6 +1272,20 @@ def cmd_advance(args: argparse.Namespace) -> None:
                 "[RA GATE] BLOCKED: You must compile a shared Context Snapshot for subagent `/fork` reuse before leaving Stage 1!\n"
                 "          Run: `python ra_context_harness.py create --workspace . --id <slice_id> --tier WORKFLOW_SLICE "
                 "--files <paths...> --summary \"...\"`",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        brick = brick_status(workspace)
+        if (
+            active_hyp
+            and "NOT BUILT" in brick.upper()
+            and state.get("brick_hypothesis") != active_hyp
+            and active_hyp not in (state.get("brick_waivers") or {})
+        ):
+            print(
+                f"[RA GATE] BLOCKED: research/INVENTORY.md says the brick is NOT BUILT, and `{active_hyp}` is not the brick.\n"
+                f"          If it is: `ra_gate.py new-hypothesis --id <same id> --slug <same slug> --brick`.\n"
+                "          If it is one part, conclude it, or get the user's words to build a part before the brick.",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -1307,7 +1376,7 @@ def cmd_advance(args: argparse.Namespace) -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
-        fork_issues = verify_subagent_fork_and_baton(rdir)
+        fork_issues = verify_subagent_fork_and_baton(rdir, state)
         if fork_issues:
             print("[RA GATE] BLOCKED: Context Forking & Subagent Baton Relay Gate failed:", file=sys.stderr)
             for fi in fork_issues:
@@ -1799,6 +1868,34 @@ def cmd_stop_rule(args: argparse.Namespace) -> None:
         cap = old_cap
     numbers["max_rounds_per_approach"] = cap if cap is not None else (old_cap or DEFAULT_MAX_ROUNDS_PER_APPROACH)
 
+    # The ruler is sealed with the rule: a live run rewrote its bench three times after misses.
+    scorer = prev.get("scorer") or {}
+    scorer_note = ""
+    if args.scorer:
+        sealed, missing = seal_scorer(workspace, args.scorer)
+        if missing:
+            gate_error(f"[RA GATE BLOCKED] `--scorer`: not found: {', '.join(missing)}.")
+        if scorer and sealed != scorer:
+            approval = (args.user_approved or "").strip()
+            problem = reason_problem(approval, "--user-approved", min_len=10)
+            if problem:
+                gate_error(
+                    f"[RA GATE BLOCKED] `{comp}`'s scorer changed since it was sealed "
+                    f"({', '.join(scorer_drift(workspace, prev)) or 'different paths'}). A new ruler makes old scores\n"
+                    "          meaningless, so it is the user's call. Show them what changed, then pass their words:\n"
+                    f"          `stop-rule --component {comp} --scorer ... --user-approved \"<what they said>\"`. ({problem})"
+                )
+            state.setdefault("scorer_changes", []).append(
+                {"component": comp, "at": now_iso(), "previous": scorer, "sealed": sealed, "user_approved": approval}
+            )
+            scorer_note = f"  Ruler changed with the user's words: \"{approval}\""
+        scorer = sealed
+    elif rule_has_numbers(numbers) and not scorer:
+        gate_error(
+            f"[RA GATE BLOCKED] `{comp}` gets a number, so seal the ruler that measures it: add `--scorer <path> [...]`\n"
+            "          (the bench script and the data it scores on, files or folders). Runs are refused once it changes."
+        )
+
     stop_rules[comp] = {
         "component": comp,
         "purpose": purpose,
@@ -1811,6 +1908,8 @@ def cmd_stop_rule(args: argparse.Namespace) -> None:
         "hypothesis": state.get("active_hypothesis"),
         **numbers,
     }
+    if scorer:
+        stop_rules[comp]["scorer"] = scorer
     if keep and old.get("failure_pending_re_evaluate"):
         stop_rules[comp]["failure_pending_re_evaluate"] = True
     if args.reset:
@@ -1840,6 +1939,10 @@ def cmd_stop_rule(args: argparse.Namespace) -> None:
         print(f"  Number                   : {numbers_line(sr)}")
     else:
         print("  Number                   : MISSING - add --metric/--target/--min-gain (Stage 2 -> 3 requires them)")
+    if sr.get("scorer"):
+        print(f"  Scorer (sealed)          : {', '.join(sr['scorer'])}")
+    if scorer_note:
+        print(scorer_note)
     if keep:
         print(
             f"  Kept from the existing rule: {sr['failed_rounds']}/{sr['max_rounds']} failed rounds, status {sr['status']}.\n"
@@ -2185,10 +2288,22 @@ def cmd_decide(args: argparse.Namespace) -> None:
         problem = reason_problem(val, flag, min_len=15)
         if problem:
             gate_error(f"[RA GATE BLOCKED] decide: {problem}")
+    approval = (args.user_approved or "").strip()
+    waiver = decision_waiver(f"{what}\n{why}")
+    if waiver:
+        problem = reason_problem(approval, "--user-approved", min_len=10)
+        if problem:
+            gate_error(
+                f"[RA GATE BLOCKED] decide: this decision {waiver}. That waives a gate: the user's call, not yours.\n"
+                "          Tell them, then pass their words: `decide ... --user-approved \"<what they said>\"`.\n"
+                f"          Or don't waive it: conclude FALSIFIED, keep the target, run the review. ({problem})"
+            )
     alts = [a.strip() for a in (args.alternatives or "").split(";") if a.strip()]
     path = rdir / "DECISIONS.md"
     existing = read_md(path) if path.exists() else "# Decisions - made and recorded by the agent instead of asking the user\n"
     body = f"- **What**: {what}\n- **Why**: {why}\n" + (f"- **Alternatives**: {'; '.join(alts)}\n" if alts else "")
+    if approval:
+        body += f"- **User approved**: \"{approval}\"\n"
     if body in existing:
         print("[RA GATE] Decision already recorded in `research/DECISIONS.md` (no change).")
         return
@@ -2855,8 +2970,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_nh.add_argument(
         "--user-approved",
         default="",
-        help="The user's exact words approving another hypothesis after 5 consecutive FALSIFIED (required then)",
+        help="The user's exact words: needed after 5 consecutive FALSIFIED, to park an open hypothesis, "
+        "or to build a part while the brick is NOT BUILT",
     )
+    p_nh.add_argument("--brick", action="store_true", help="This hypothesis is the brick (crudest end-to-end version)")
     p_nh.set_defaults(func=cmd_new_hypothesis)
 
     p_adv = sub.add_parser("advance", help="Validate current stage artifacts and advance to the next stage")
@@ -2946,6 +3063,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Rounds one approach family gets before the CAP lock (default {DEFAULT_MAX_ROUNDS_PER_APPROACH}; re-registering cannot raise it)",
     )
+    p_sr.add_argument("--scorer", nargs="+", default=None,
+                      help="Bench script(s) and data the metric is measured with; sealed, runs refused once they change")
+    p_sr.add_argument("--user-approved", default="", help="The user's exact words; required to re-seal a changed scorer")
     p_sr.add_argument("--agent", default="PRIMARY_AGENT", help="Agent or session ID")
     p_sr.set_defaults(func=cmd_stop_rule)
 
@@ -2965,6 +3085,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("--what", required=True, help="The decision (>= 15 chars)")
     p_dec.add_argument("--why", required=True, help="The reason (>= 15 chars)")
     p_dec.add_argument("--alternatives", default="", help="Options considered, separated by `;`")
+    p_dec.add_argument("--user-approved", default="", help="The user's exact words; required when the decision waives a gate")
     p_dec.add_argument("--agent", default="PRIMARY_AGENT", help="Agent or session ID")
     p_dec.set_defaults(func=cmd_decide)
 

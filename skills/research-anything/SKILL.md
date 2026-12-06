@@ -112,6 +112,12 @@ RA runs like an R&D department, not a help desk. **The user owns the vision, the
 - **Ask the user only when**: (a) a choice would change `VISION_AND_MISSION.md` or break an `INVARIANTS.md` rule; (b) the Option Sweep is exhausted or 5 hypotheses in a row were falsified; (c) an action is destructive or irreversible outside `research/`; (d) graduation sign-off. Then ask once, with your recommended answer.
 - **"Should I try A or B?" is never a question** — race both and report the scoreboard.
 - **No fake work**: a fix you can't score, a retry with a tweak, or a re-run of the same idea under a new name is not progress. The scoreboard and the plateau lock exist to catch exactly that.
+- **No side doors (gate-enforced, v1.7)**: every lock guards the end of a path, so leaving sideways is closed too.
+  - **One open hypothesis.** `new-hypothesis` is refused while another is open. Leave by `conclude` (FALSIFIED counts toward the 5-fail stop) or reach PROVEN. Parking it needs the user's words (`--user-approved`).
+  - **Brick first.** While `INVENTORY.md` says the brick is NOT BUILT, the next hypothesis is the brick (`new-hypothesis --brick`). A part first needs the user's words.
+  - **Frozen ruler.** A numeric stop rule seals its scorer (`--scorer <bench script and data>`). Once it changes, runs are refused; a new ruler needs the user's words.
+  - **Rounds from Stage 3, on the open hypothesis only.** Earlier, only `--initial-repro` runs, unscored. Every run keeps its output beside its log; a silent run is a FAIL.
+  - **`decide` cannot waive a gate.** A decision that keeps a result under target, changes what the score counts, skips a review, or answers an outside DRIFTING/WRONG verdict needs `--user-approved`.
 
 ---
 
@@ -147,7 +153,7 @@ To keep the manager's context from bloating and decaying during deep R&D:
    - **`BASE_FRAMEWORK` (Tier 1)**: Domain/framework rules, `INVARIANTS.md`, crawled skills. Kept across the track; thrown away only when invariants or framework configs change.
    - **`WORKFLOW_SLICE` (Tier 2)**: Subsystem `-N` to `+N` hop map, `PROTECTED_WORKING` nodes, `BC-xxx` contracts, and file SHA-256 hashes. Forked across sibling subagents; **thrown away immediately** on `HASH_DRIFT` (any tracked file edited), `MAX_REUSE_EXCEEDED`, or `TTL_EXPIRED`.
    - **`TASK_EPHEMERAL` (Tier 3)**: 1-task delta (`max_reuses = 1`). **Thrown away immediately** after 1 fork or if the subagent fails/drifts.
-   - **Hard Gate**: `ra_gate.py advance` blocks leaving Stage 1 without an active `BASE_FRAMEWORK` or `WORKFLOW_SLICE` snapshot, and blocks leaving Stage 3 unless at least one subagent fork (`ra_context_harness.py fork`) and 1-concurrency baton return (`ra_context_harness.py return-baton`) have completed.
+   - **Hard Gate**: `ra_gate.py advance` blocks leaving Stage 1 without an active `BASE_FRAMEWORK` or `WORKFLOW_SLICE` snapshot, and blocks leaving Stage 3 unless a worker has done the bench work: a reviewed native sub-agent report (`ra_gate.py review`), or a completed fork (`ra_context_harness.py fork`) and baton return (`ra_context_harness.py return-baton`).
    - Read [subagent context and forking rules](references/subagent-context-and-forking.md).
 
 ---
@@ -253,12 +259,13 @@ Every time `ra_gate.py` runs, it echoes **the active stage instructions**, **Wor
   ```bash
   python "${CLAUDE_SKILL_DIR}/scripts/ra_gate.py" new-hypothesis --id H001 --slug "<short-name>" --agent "<agent-or-session-id>" --parent "NONE"
   ```
-- **If the brick is NOT BUILT, the hypothesis is the brick.** Otherwise it targets the brick's weakest link, and nothing else.
+- **If the brick is NOT BUILT, the hypothesis is the brick** (`new-hypothesis ... --brick`; the gate refuses anything else without the user's words). Otherwise it targets the brick's weakest link, and nothing else.
 - Complete **Section 2 (Workflow Context, Culprit Proof & Pre-Edit/Pre-Creation Justification)** and **Section 3 (Option Sweep, Baseline & Stop Rule)** in `research/hypotheses/Hxxx_<slug>/REPORT.md`: ≥ 3 approach **families** (parameter variants of one approach count once), the baseline to beat, success criteria on unseen hard data, a plateau rule, and the chosen approach's first-principles formulation.
 - Register the stop rule **with a number** before building (gate-enforced). Every R&D problem has one; if nothing else, the pass-rate over real cases (0..1):
   ```bash
-  python "${CLAUDE_SKILL_DIR}/scripts/ra_gate.py" stop-rule --workspace "." --component "<slug>" --purpose "..." --success-criteria "..." --metric "<name>" --target <x> --min-gain <dx> [--lower-is-better] --max-rounds 2 --if-never-works "<next family from the sweep>"
+  python "${CLAUDE_SKILL_DIR}/scripts/ra_gate.py" stop-rule --workspace "." --component "<slug>" --purpose "..." --success-criteria "..." --metric "<name>" --target <x> --min-gain <dx> [--lower-is-better] --max-rounds 2 --if-never-works "<next family from the sweep>" --scorer <bench script> <held-out data>
   ```
+  `--scorer` seals the ruler. Keep it apart from the approach code: the approaches change, the ruler doesn't.
 
 ### Stage 3: Quarantined Sandbox Prototype, Context Forking & Production `.log` Wiring (`research/sandbox/Hxxx_<slug>/`)
 - **Protect the Main Codebase & Protected Nodes from Poisoning**: Build and test the prototype inside `research/sandbox/Hxxx_<slug>/` (or an isolated git branch/snapshot). Never pile unverified experiment code onto the main codebase, and never touch `PROTECTED_WORKING` functions.

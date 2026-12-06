@@ -142,7 +142,7 @@ Every skill in this repo splits on one axis: **who can invoke it**.
 | **9. The "Hardcoded Data" Slippery Slope & Band-Aids** | Sees legitimate math/syntax symbols (like `=`) labeled `# hardcoded` and uses that as an excuse to dump lookup tables, `if input == X: return Y`, or `try/except: pass` band-aids when stuck. | **Axiom Seal + AST Cheese Auditor (`ra_cheese_audit.py`)**: Separates SHA-256 sealed `AXIOMATIC_PRIMITIVES` from forbidden data cheesing; fails immediately if tampered with. |
 | **10. Misalignment & Lazy Repeat Questions** | Starts coding before aligning with the user, or asks the user the same question repeatedly instead of checking reference images and docs already on disk. | **`/ra-talk` + Pre-Question Gate (`check-question`)**: Scans `GLOSSARY.md`, `reference/`, `assets/`, and `REFERENCES_INDEX.md` first, then runs frontier grilling rounds and updates `GLOSSARY.md` inline. |
 
-| **11. Lazy Retry Loops & Fake Progress** | Tweaks the same approach for hours ("tracks better", "speeds up"), re-runs it under a new name, and calls activity progress. | **Scoreboard + Plateau Lock (v1.4)**: every `ra_log_engine.py run` is a round that must print `RA_SCORE=`; 3 blind or 2 flat rounds lock the approach until a **fresh subagent's** `COLD_REVIEW_<n>.md` (`CONTINUE | SWITCH | BRICK-FIRST`) is registered via `ra_gate.py cold-review`. |
+| **11. Lazy Retry Loops & Fake Progress** | Tweaks the same approach for hours ("tracks better", "speeds up"), re-runs it under a new name, and calls activity progress. | **Scoreboard + Plateau Lock (v1.4)**: every `ra_log_engine.py run` is a round that must print `RA_SCORE=`; 3 blind or 2 flat rounds lock the approach until a **fresh subagent's** `COLD_REVIEW_<n>.md` (`CONTINUE | SWITCH | BRICK-FIRST`) is registered via `ra_gate.py cold-review`. **No side doors (v1.7)**: one open hypothesis, a sealed scorer, rounds only from Stage 3, and no self-signed waivers. |
 | **12. Manager Does the Bench Work & Forgets the Plan** | The main agent writes the prototypes itself, never reviews what workers return, and after compaction forgets which approaches are dead. | **Lab Manager Harness (v1.5, `ra_hooks.py`)**: the main agent is blocked from writing code (workers do it), every worker report forces a review meeting (`ra_gate.py review` with `DECISION / LESSON / NEXT`), and a live **lab board** (aim, user directives verbatim, approaches with paper ceiling + trend, lessons, next decision) is pushed into context on every prompt, after compaction and every 25 tool calls. |
 
 ---
@@ -232,6 +232,7 @@ python scripts/ra_gate.py status --workspace .
 
 # Start a new hypothesis, seal axioms, advance, conclude, or graduate
 python scripts/ra_gate.py new-hypothesis --workspace . --id H001 --slug "retry_fix" --agent "MAIN_ORCHESTRATOR"
+#   one open at a time; add --brick while INVENTORY.md says NOT BUILT; --user-approved "<words>" parks the open one
 python scripts/ra_gate.py seal-axioms --workspace . --file "src/axioms.py"   # sandbox paths are refused
 python scripts/ra_gate.py advance --workspace .
 python scripts/ra_gate.py conclude --workspace . --verdict PROVEN \
@@ -241,12 +242,13 @@ python scripts/ra_gate.py conclude --workspace . --verdict PROVEN \
 
 # Product loop & lab manager (v1.4 / v1.5)
 python scripts/ra_gate.py stop-rule --workspace . --component "tile_reader" --purpose "..." --success-criteria "..." \
-  --metric "checkpoint_pass_rate" --target 0.9 --min-gain 0.02 --max-rounds 2 --if-never-works "ocr"
+  --metric "checkpoint_pass_rate" --target 0.9 --min-gain 0.02 --max-rounds 2 --if-never-works "ocr" \
+  --scorer bench/score_tiles.py data/heldout/   # sealed ruler: runs refused once it changes
 python scripts/ra_gate.py ceiling --workspace . --approach "template_match" --estimate 0.6 --basis "39-point hand test"
 python scripts/ra_gate.py status --workspace . --scoreboard          # hand to a FRESH subagent when locked
 python scripts/ra_gate.py cold-review --workspace . --file "research/hypotheses/H001_x/COLD_REVIEW_1.md" --reviewer "cold-1"
 python scripts/ra_gate.py review --workspace . --file "research/reviews/REVIEW_1.md"   # DECISION / LESSON / NEXT
-python scripts/ra_gate.py decide --workspace . --what "..." --why "..." --alternatives "a; b"
+python scripts/ra_gate.py decide --workspace . --what "..." --why "..." --alternatives "a; b"   # waiving a gate needs --user-approved
 python scripts/ra_gate.py directive --workspace . --quote "<user's exact words>" --source "chat 2026-11-08"
 python scripts/ra_gate.py board --workspace .                        # live lab board
 python scripts/ra_gate.py resume --workspace .                       # pick an existing run back up
@@ -348,6 +350,7 @@ OpenCode has no pre-tool hook, so its lane is glob rules only (best-effort). Kno
 
 ### Changelog
 
+- **1.7.0 (unreleased)**: No side doors. A real run walked around every lock without tripping one: it kept opening new hypotheses, rewrote its bench after misses, ran rounds from Stage 1, and waived gates with `decide`. Now: one open hypothesis at a time (leaving = FALSIFIED, parking = the user's words); `--brick` while the brick is NOT BUILT; `stop-rule --scorer` seals the ruler and runs are refused once it changes; scored rounds only from Stage 3 and only on the open hypothesis; every run keeps its output (`run_<stamp>.out.txt`) and a silent run is a FAIL; a report-only cheese scan on every scored round (shown on the board); `decide` needs `--user-approved` to waive a gate; the Stage 3 gate accepts reviewed native workers; the manager hook no longer blocks on `>` inside quotes, `>=`, `$var` targets or Windows backslash paths.
 - **1.6.0**: Safety harness. Real-identity resolution, `allow-agent` / `revoke-agent` / `opencode-rules`, the `remove` delete door with `.trash`, Claude Code hook blocks (shell deletes, agent CLIs, encoded commands; PowerShell matchers), OpenCode deny rules, injection templates with answer gates. The platform command catalogue is no longer advertised to agents. Claude Code workers are told apart from the manager by their own transcript. The OpenCode lane is best-effort: see "What the OpenCode rules do not cover" above. A grant's quote must name the agent (harness and model); a model grant covers that model only. OpenCode identity falls back to the newest assistant message when the session has no model column. CLI workers carry `RA_WORKER`. Forge writes the delete door into `AGENTS.md`.
 
 ---

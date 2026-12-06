@@ -1044,10 +1044,60 @@ def _print_plateau_lock(common: Any, workspace: Path, state: Dict[str, Any], hyp
     print("=" * 78, file=stream)
 
 
+EARLY_STAGES = ("STAGE_0_INTAKE_AND_SYNC", "STAGE_1_WORKFLOW_AND_CONTEXT_MAPPING", "STAGE_2_HYPOTHESIS_FORMULATION")
+CHEESE_CATEGORIES = ("CHEESE", "BANDAID")
+
+
+def _round_cheese(workspace: Path, state: Dict[str, Any], hyp: str, approach: str) -> List[str]:
+    """Report-only cheese scan of the approach's sandbox folder (whole hypothesis sandbox when it has none)."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        import ra_cheese_audit as rca
+    except ImportError:
+        return []
+    base = workspace / "research" / "sandbox" / hyp
+    root = base / approach if (base / approach).is_dir() else base
+    if not root.is_dir():
+        return []
+    sealed = set((state.get("sealed_axioms") or {}).keys())
+    hits: List[str] = []
+    for f in rca.walk_code_files(root):
+        try:
+            _, findings = rca.audit_file(f, sealed, workspace)
+        except Exception:
+            continue
+        for cat, line, msg, _snip in findings:
+            if cat in CHEESE_CATEGORIES:
+                hits.append(f"{_rel_to(workspace, f)}:{line} {cat} {msg}")
+    return hits
+
+
 def _scoreboard_gate(args: argparse.Namespace, workspace: Path, state: Dict[str, Any], hyp: str) -> Tuple[Any, Optional[str]]:
     """(ra_common or None, approach key or None); exits 2 when the plateau lock or approach rules refuse the run."""
     if hyp == "STANDALONE":
         return None, None
+    active = state.get("active_hypothesis")
+    if hyp != active:
+        print(
+            f"[RA LOG ENGINE BLOCKED] `{hyp}` is not the open hypothesis (open: `{active or 'none'}`). Nothing was run.\n"
+            "  Rounds count only on the open one; a closed or renamed hypothesis is not a fresh budget.\n"
+            f"  Use `--hypothesis {active}`" + (" or " if active else "") + "`--hypothesis STANDALONE` (not scored).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    stage = state.get("current_stage") or ""
+    if stage in EARLY_STAGES:
+        if args.initial_repro:
+            return _ra_common(), None
+        print(
+            f"[RA LOG ENGINE BLOCKED] `{hyp}` is in {stage}. Nothing was run. Scored rounds start in Stage 3:\n"
+            "  finish this stage's gates and run `ra_gate.py advance`. A bug reproduction may run now with\n"
+            "  `--initial-repro` (not scored).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     board = (state.get("scoreboard") or {}).get(hyp) or {}
     numeric = any(
         sr.get("hypothesis") == hyp and sr.get("min_gain") is not None for sr in (state.get("stop_rules") or {}).values()
@@ -1070,6 +1120,24 @@ def _scoreboard_gate(args: argparse.Namespace, workspace: Path, state: Dict[str,
         sys.exit(2)
     found = common.metric_rule(state, hyp)
     required = bool(found and found[1].get("min_gain") is not None)
+    if required:
+        comp, sr = found
+        if not sr.get("scorer"):
+            print(
+                f"[RA LOG ENGINE BLOCKED] stop rule `{comp}` has a number but no sealed scorer. Nothing was run.\n"
+                f"  Seal the ruler first: `ra_gate.py stop-rule --component {comp} --scorer <bench script and data>`.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        drift = common.scorer_drift(workspace, sr)
+        if drift:
+            print(
+                f"[RA LOG ENGINE BLOCKED] the scorer of `{comp}` changed since it was sealed: {', '.join(drift)}.\n"
+                "  Nothing was run. Put the sealed scorer back, or show the user what changed: a new ruler is\n"
+                f"  their call (`ra_gate.py stop-rule --component {comp} --scorer ... --user-approved \"<their words>\"`).",
+                file=sys.stderr,
+            )
+            sys.exit(2)
     raw = (args.approach or "").strip()
     if not raw:
         if required:
@@ -1238,8 +1306,24 @@ def cmd_run(args: argparse.Namespace) -> None:
         )
         outcome = "FAIL"
         exit_code = rc if 0 < rc < 256 else (128 - rc if -64 < rc < 0 else 1)
+    elif not out.strip() and not err.strip() and _count_records(log_file) == 0:
+        # A live run: 5 of 9 PASS logs were 0 bytes; a run that leaves no trace proves nothing.
+        logger.log_fail(
+            role="Real-Environment Process Execution",
+            reason="Silent run: exit 0 with no output and no log records - nothing shows what it did",
+            inputs={"cmd": shown_cmd},
+            state_before={"process": "STARTING"},
+            state_after={"process": "EXIT_0_SILENT"},
+            contract="RUN_LEAVES_EVIDENCE",
+            elapsed_ms=elapsed_ms,
+            flow="ra_log_engine:cmd_run->subprocess",
+        )
+        outcome, exit_code = "FAIL", 1
     else:
         outcome, exit_code = "PASS", 0
+
+    out_file = log_file.with_name(log_file.stem + ".out.txt")
+    out_file.write_text(f"$ {shown_cmd}\n--- stdout ---\n{out}\n--- stderr ---\n{err}\n", encoding="utf-8")
 
     score: Optional[float] = None
     if common is not None:
@@ -1258,6 +1342,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         "approach": approach,
         "score": score,
         "unseen": bool(args.unseen),
+        "output": _rel_to(workspace, out_file),
+        "output_sha256": _sha256_file(out_file),
     }
     state["log_audit_passed"] = False  # an older audit no longer describes the latest run
     locked = False
@@ -1271,6 +1357,10 @@ def cmd_run(args: argparse.Namespace) -> None:
         sb_notes, plateau = common.sb_record_round(
             workspace, state, hyp, approach, score=score, unseen=bool(args.unseen), log=rel_log, exit_code=rc
         )
+    cheese: List[str] = []
+    if common is not None and approach:
+        cheese = _round_cheese(workspace, state, hyp, approach)
+        common.sb_get(state, hyp)["approaches"][approach]["rounds"][-1]["cheese"] = len(cheese)
     _save_state(state_path, state)
 
     for label, text in (("stdout", out), ("stderr", err)):
@@ -1288,6 +1378,8 @@ def cmd_run(args: argparse.Namespace) -> None:
             f"Recorded `[STUCK]` state in `{rel_log}`.",
             file=sys.stderr,
         )
+    elif outcome == "FAIL" and rc == 0:
+        print(f"  [FAIL] Silent run: exit 0 with no output and no log records. Logged to `{rel_log}`.")
     elif outcome == "FAIL":
         print(f"  [FAIL] Process exited with code {rc} ({elapsed_ms:.1f}ms). Logged to `{rel_log}`.")
     else:
@@ -1308,6 +1400,11 @@ def cmd_run(args: argparse.Namespace) -> None:
         )
         for note in sb_notes:
             print(f"  {note}")
+        if cheese:
+            print(f"  CHEESE   : {len(cheese)} finding(s) in this approach's code (hardcoded answers or band-aids):")
+            for c in cheese[:3]:
+                print(f"    - {c}")
+            print("  A score bought with cheese is not progress: remove it before the next round.")
         if plateau:
             sys.stdout.flush()
             _print_plateau_lock(

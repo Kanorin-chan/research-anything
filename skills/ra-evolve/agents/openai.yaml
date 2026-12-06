@@ -1,0 +1,3 @@
+interface:
+  display_name: "RA Evolve (OpenEvolve Improver)"
+  short_description: "Improve a chosen winner against a blind scorer with OpenEvolve, checked on unseen data"

@@ -66,6 +66,7 @@ Use **RA (`research-anything`)** as either the **Full 8-Stage Autonomous R&D Sup
 | **`ra-log-verify`** (`/ra-log`) | **Verify in the real environment via `.log` telemetry** (no 30-minute synthetic unit-test marathons). | Wires `RALogger` and runs `ra_log_engine.py run` + `audit`. |
 | **`ra-visual-audit`** (`/ra-visual`) | **Verify real UI screenshots & provided-asset fit** (catch ignored assets, broken paths, or stretched aspect ratios). | Runs `ra_visual_audit.py scan-assets`, `init`, and `audit`. |
 | **`ra-anti-cheese`** (`/ra-cheese`) | **Seal axioms, scan for hardcoded lookup tables/band-aids, or forge project hooks & `ra-reviewer`**. | Runs `ra_cheese_audit.py` and `ra_forge.py`. |
+| **`ra-evolve`** (`/ra-evolve`) | **Improve a chosen winner** that has a fast scorer: evolve it with [OpenEvolve](https://github.com/algorithmicsuperintelligence/openevolve), then check it on unseen data. Never for research. | Runs `ra_evolve.py init`, `run`, `exam` (needs `pip install openevolve`). |
 | **`research-anything`** *(Full Super-Skill)* | **Full 8-Stage zero-shot invention, novel algorithm/architecture/game/hardware R&D**. | Drives the complete `STAGE_0` $\rightarrow$ `STAGE_7` state machine via `ra_gate.py`. |
 
 Standard AI coding fails on novel inventions and complex systems because models read only surface data, fix 1-hop symptoms without checking the downstream blast radius, mutate innocent working functions, pattern-match against training data ("boilerplate reflex"), write useless happy-path unit tests, slap duct-tape band-aids over bugs, or sneak hardcoded data ("cheese") into the system when stuck. **RA overrides those reflexes with a strict, state-machine-enforced Scientific Method.**
@@ -92,7 +93,7 @@ A new product is not one guess tested in isolation. The **vision stays fixed; th
 4. **Weakest link only**: run the brick, measure it, and work on the one part that limits it most.
 5. **Option sweep, then race**: for that link, list approaches from ≥ 3 different families (e.g. recognising an item: template/pixel match, OCR, a detector model, reading game data, tapping the UI to ask). Race the promising ones cheaply on the same real data against a baseline. Pick on numbers.
 6. **Plateau = switch, not tweak — enforced by the scoreboard**: every `ra_log_engine.py run` is a round, and the program prints `RA_SCORE=<number>`. The engine **locks all further runs** of the hypothesis when progress stops: 3 rounds without a score, 2 rounds below the minimum gain, or the per-approach round cap. Only a **fresh subagent** (no history; given `INVENTORY.md`, REPORT Section 3 and `ra_gate.py status --scoreboard`) can unlock it, by writing a `COLD_REVIEW_<n>.md` that ends in `VERDICT: CONTINUE | SWITCH | BRICK-FIRST`, registered with `ra_gate.py cold-review`. A main agent deep in a run anchors on its own attempts; fresh eyes don't.
-7. **Graduate, use, repeat**: the winner graduates with the user's sign-off; the next weakest link starts the next generation.
+7. **Graduate, use, repeat**: the winner graduates with the user's sign-off; the next weakest link starts the next generation. To squeeze a graduated winner that has a fast scorer, use `ra-evolve`: it improves, it never picks the approach.
 
 **Red flags — stop and re-read this section:**
 - Several hypotheses on the same part while the brick still doesn't run end to end.

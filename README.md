@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Version: 1.6.0](https://img.shields.io/badge/Version-1.6.0-orange.svg)](#)
 [![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
-[![Zero Dependencies](https://img.shields.io/badge/Dependencies-None%20(Stdlib)-brightgreen.svg)](#)
+[![Core: Zero Dependencies](https://img.shields.io/badge/Core%20Dependencies-None%20(Stdlib)-brightgreen.svg)](#credits--built-on)
 [![Platforms](https://img.shields.io/badge/Platforms-OpenCode%20%7C%20Claude%20Code%20%7C%20Codex%20%7C%20Antigravity%20%7C%20Gemini%20CLI-purple.svg)](#installation-30-second-setup)
 
 **RA (`research-anything`)** is a composable **Super-Skill Suite** for first-principles R&D, stateful project grilling, systemic multi-hop root-cause debugging, `/fork` context controlling, real-environment `.log` telemetry, and User-Eyes visual/asset reality auditing across **OpenCode**, **Claude Code**, **OpenAI Codex**, **Google Antigravity (AGY)**, and **Gemini CLI**.
@@ -53,13 +53,13 @@ In VS Code, run **Chat: Install Plugin From Source** and enter `https://github.c
 <details>
 <summary><strong>OpenCode, Antigravity (AGY), Claude Code, Codex & Gemini CLI</strong> (One-Command Python Installer)</summary>
 
-Clone this repository and run [`install.py`](./install.py) (zero dependencies, Python 3.8+ stdlib):
+Clone this repository and run [`install.py`](./install.py) (zero dependencies, Python 3.8+ stdlib; only the optional `ra-evolve` needs `pip install openevolve`):
 
 ```bash
 git clone https://github.com/Kanorin-chan/research-anything.git
 cd research-anything
 
-# Install all 11 composable skills globally across OpenCode, Claude Code, Codex, Antigravity, and Gemini CLI:
+# Install all 12 composable skills globally across OpenCode, Claude Code, Codex, Antigravity, and Gemini CLI:
 python install.py --target all
 
 # Or install for a specific platform:
@@ -121,6 +121,7 @@ Every skill in this repo splits on one axis: **who can invoke it**.
 - **[`ra-log-verify`](./skills/ra-log-verify/SKILL.md)**: **Production `.log` Telemetry Spine, OS Watchdog & Flow Auditor.** Injects zero-dependency `RALogger` (`Python`/`JS`/`TS`/`PHP`), runs real commands under an OS watchdog timer (`ra_log_engine.py run --timeout-sec 60`), and audits `[PASS]`/`[DECISION]`/`[STUCK]`/`[FAIL]` hops + `BC-xxx` contracts (`ra_log_engine.py audit`).
 - **[`ra-visual-audit`](./skills/ra-visual-audit/SKILL.md)**: **User-Eyes Visual, Provided-Asset & Container-Fit Gate.** Auto-discovers provided workspace assets (`assets/`, `public/`, `icons/`, `sprites/`), extracts native `WxH` dimensions & aspect ratios (`W:H`) for container fitting (`ra_visual_audit.py scan-assets`), blocks ignored provided assets (`[IGNORED_PROVIDED_ASSETS]`) or broken asset paths (`[BROKEN_ASSET_PATH]`), and audits real screenshots (`>= 64x64`, Shannon entropy `>= 2.2`).
 - **[`ra-anti-cheese`](./skills/ra-anti-cheese/SKILL.md)**: **Axiom Seal, Anti-Cheese AST Scanner & Self-Forging Harness/Reviewer.** Cryptographically seals `AXIOMATIC_PRIMITIVES` (`ra_gate.py seal-axioms`), scans for hardcoded lookup tables and band-aids (`ra_cheese_audit.py`), and forges `project_harness.py` + the cold-eyes `ra-reviewer` agent (`ra_forge.py`).
+- **[`ra-evolve`](./skills/ra-evolve/SKILL.md)**: **Improve a Chosen Winner With [OpenEvolve](https://github.com/algorithmicsuperintelligence/openevolve) (optional).** For code that already works and already won, never for research. OpenEvolve evolves it against your scorer (`RA_SCORE=`) on a model the user granted (`allow-agent --agent api:<model>` for an OpenAI-compatible endpoint); RA rejects cheese before scoring, keeps the held-out exam command away from the evolver, and gives `IMPROVED` / `OVERFIT` / `NO_GAIN` on unseen data (`ra_evolve.py init`, `run`, `exam`). Never writes into your project.
 - **[`ra-grilling`](./skills/ra-grilling/SKILL.md)**: **Relentless Design-Tree Interview Primitive.** Interviews the user in frontier rounds (`❓ Q1 ... ➡️ Recommended`), checking local files/images for facts first via `check-question`.
 - **[`ra-domain-modeling`](./skills/ra-domain-modeling/SKILL.md)**: **Active Shared Language (`GLOSSARY.md`), Invariants (`INVARIANTS.md`) & ADR Builder.** Challenges fuzzy/overloaded terms, stress-tests with concrete edge cases, cross-references code with Zero-Trust Comment verification, and updates `GLOSSARY.md` & `INVARIANTS.md` inline.
 - **[`research-anything`](./skills/research-anything/SKILL.md)**: **The Full 8-Stage Super-Skill (`STAGE_0` $\rightarrow$ `STAGE_7`).** Orchestrates the entire Scientific Method state machine for zero-shot inventions, novel algorithms, neural architectures, custom cryptography, games, and hardware/material systems.
@@ -320,6 +321,19 @@ python scripts/ra_crawler.py paper --workspace . --query "monotonic state lattic
 python scripts/ra_crawler.py data --workspace . --query "json-test-suite"
 ```
 
+### 6. `ra_evolve.py` — Improve a Chosen Winner With OpenEvolve (Optional)
+```bash
+# Needs: pip install openevolve, and the user's grant for the mutator model
+python scripts/ra_gate.py allow-agent --workspace . --agent "api:<model>" --quote "<the user's exact words>" --source "<when>"
+
+# Copy the winner, write the scorer wrapper + config, score the original on seen and unseen data
+python scripts/ra_evolve.py init --workspace . --name speedup --program solver.py \n  --score-cmd "python bench.py --data seen {program}" --unseen-cmd "python bench.py --data heldout {program}" \n  --model "api:<model>" --api-base "http://127.0.0.1:8080/v1" --lower-is-better
+
+# Evolve (long job), then the exam: IMPROVED / OVERFIT / NO_GAIN / BROKEN / REJECTED in EXAM.md + best.diff
+python scripts/ra_evolve.py run --workspace . --name speedup
+python scripts/ra_evolve.py exam --workspace . --name speedup
+```
+
 ---
 
 ## Safety Harness (v1.6)
@@ -354,6 +368,11 @@ OpenCode has no pre-tool hook, so its lane is glob rules only (best-effort). Kno
 - **1.6.0**: Safety harness. Real-identity resolution, `allow-agent` / `revoke-agent` / `opencode-rules`, the `remove` delete door with `.trash`, Claude Code hook blocks (shell deletes, agent CLIs, encoded commands; PowerShell matchers), OpenCode deny rules, injection templates with answer gates. The platform command catalogue is no longer advertised to agents. Claude Code workers are told apart from the manager by their own transcript. The OpenCode lane is best-effort: see "What the OpenCode rules do not cover" above. A grant's quote must name the agent (harness and model); a model grant covers that model only. OpenCode identity falls back to the newest assistant message when the session has no model column. CLI workers carry `RA_WORKER`. Forge writes the delete door into `AGENTS.md`.
 
 ---
+
+## Credits & Built On
+
+- **[OpenEvolve](https://github.com/algorithmicsuperintelligence/openevolve)** (Apache-2.0): the evolution engine behind the optional `ra-evolve` skill (LLM mutation, MAP-Elites, island populations). RA calls it as an installed package and does not copy its code.
+- **[AlphaEvolve](https://deepmind.google/blog/alphaevolve-a-gemini-powered-coding-agent-for-designing-advanced-algorithms/)** (Google DeepMind): the original idea OpenEvolve implements.
 
 ## License
 

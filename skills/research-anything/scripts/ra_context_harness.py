@@ -656,7 +656,7 @@ def cmd_fork(args: argparse.Namespace) -> None:
 
     # Unresolved form keeps a short (8.3) cwd, which Claude Code may have used for its project folder.
     # Dispatch lines: this harness, plus any the user granted. Nothing else is printed.
-    shown = [p for p in dict.fromkeys([own, platform] + [_PLATFORM_OF[h] for h in (common.granted_harnesses(workspace) if common else [])])
+    shown = [p for p in dict.fromkeys([own, platform] + [_PLATFORM_OF.get(h) for h in (common.granted_harnesses(workspace) if common else [])])
              if p in _HARNESS_OF]
     # Granted CLI lines carry the granted model's -m: a bare launch runs the default model, which nobody granted.
     cli_lines = [

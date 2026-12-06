@@ -60,6 +60,7 @@ Use any of these skills on their own when you only need one specific capability:
 - **`/ra-log-verify`**: **Production `.log` Telemetry Spine, OS Watchdog & Flow Auditor**. Injects `RALogger` (`Python`/`JS`/`TS`/`PHP`), runs the real command under an OS watchdog timer (`ra_log_engine.py run --timeout-sec 60`), and audits `[PASS]`/`[DECISION]`/`[STUCK]`/`[FAIL]` hops and `BC-xxx` contracts (`ra_log_engine.py audit`).
 - **`/ra-visual-audit`**: **User-Eyes Visual, Provided-Asset & Container-Fit Gate**. Scans workspace asset folders for provided assets and native `WxH` aspect ratios (`ra_visual_audit.py scan-assets`), catches ignored provided assets (`[IGNORED_PROVIDED_ASSETS]`) or broken asset paths (`[BROKEN_ASSET_PATH]`), and audits real rendered screenshots (`ra_visual_audit.py audit`).
 - **`/ra-anti-cheese`**: **Axiom Seal, Anti-Cheese AST Scanner & Self-Forging Harness/Reviewer**. Seals legitimate `AXIOMATIC_PRIMITIVES` (`ra_gate.py seal-axioms`), scans for lookup tables / hardcoded branches / band-aids (`ra_cheese_audit.py`), and forges `project_harness.py` + `ra-reviewer` (`ra_forge.py`).
+- **`/ra-evolve`**: **Improve a Chosen Winner With OpenEvolve**. For code that already works and already won, with a scorer that prints `RA_SCORE` in seconds plus a held-out exam scorer. Evolves it with OpenEvolve on a user-granted model, rejects cheese before scoring, and gives `IMPROVED` / `OVERFIT` / `NO_GAIN` on unseen data (`ra_evolve.py init`, `run`, `exam`). Not for research or choosing an approach.
 
 ---
 

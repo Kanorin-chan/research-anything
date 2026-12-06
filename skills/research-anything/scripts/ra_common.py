@@ -2081,7 +2081,8 @@ def resolve_identity(env: Optional[Mapping[str, str]] = None, payload: Optional[
 # Agent permissions: only the user can let one agent use another.
 # ---------------------------------------------------------------------------
 
-HARNESS_NAMES = ("opencode", "claude-code", "codex", "agy")
+# `api` = a model behind an OpenAI-compatible endpoint; only ra-evolve calls it (no CLI, no sub-agent tool).
+HARNESS_NAMES = ("opencode", "claude-code", "codex", "agy", "api")
 _HARNESS_ALIASES = {"claude": "claude-code", "claudecode": "claude-code", "gemini": "agy", "antigravity": "agy"}
 
 
@@ -2123,7 +2124,7 @@ def _save_permissions(workspace: Path, data: Dict[str, Any]) -> None:
 
 # Words a user says when naming each harness.
 _HARNESS_WORDS = {"opencode": ("opencode",), "claude-code": ("claude",), "codex": ("codex",),
-                  "agy": ("agy", "antigravity", "gemini")}
+                  "agy": ("agy", "antigravity", "gemini"), "api": ("api", "endpoint", "server")}
 # Model-id parts that name a tier or size, not a model: "use the next one" must not grant qwen3.8-flash-next.
 _GENERIC_MODEL_WORDS = {
     "pro", "flash", "next", "free", "mini", "max", "plus", "lite", "turbo", "preview", "latest", "instruct", "chat",
@@ -2195,6 +2196,10 @@ def grant_scope(agent: str) -> str:
     key = _canonical_agent(agent)
     harness, _, model = key.partition(":")
     cli = _HARNESS_WORDS.get(harness, (harness,))[0]
+    if harness == "api":
+        who = f"model={model}" if model else "every model"
+        return (f"Covers: ra-evolve (OpenEvolve) calls to {who} on an OpenAI-compatible endpoint.\n"
+                "Not covered: any harness CLI or sub-agent.")
     if not model:
         return (f"Covers: every {harness} model, through the native sub-agent tool and any `{cli}` CLI launch, "
                 f"including `{cli}` without -m (its default model).")

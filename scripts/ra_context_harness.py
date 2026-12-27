@@ -519,7 +519,98 @@ def native_dispatch(p: str, rel_fork: str, rel_report: str, name: str) -> str:
     return "use your harness's own subagent tool; point it at the brief file above."
 
 
+def idea_worker(common: Any, workspace: Path, rid: str, name: str) -> Dict[str, Any]:
+    """Worker `name` of OPEN idea round `rid`'s current pass: {round, pass, role, brief, context, out}, paths relative
+    to the workspace. Exits 1 for a missing or closed round, or a name the pass does not list."""
+    def stop(msg: str) -> None:
+        emit(f"[RA CONTEXT HARNESS BLOCKED] {msg}", sys.stderr)
+        sys.exit(1)
+
+    if common is None:
+        stop("--ideas needs ra_common.py beside this script.")
+    try:
+        rdir, meta = common.load_round(workspace, rid)
+    except KeyError:
+        stop(f"no idea round {rid} under research/ideas/ (ra_ideas.py show --workspace . lists them).")
+    if meta.get("status") != "OPEN":
+        stop(f"idea round {rid} is {meta.get('status')}; --ideas forks only the workers of an OPEN round.")
+    files = common.round_worker_files(meta, name)
+    if files is None:
+        p = common.round_passes(meta)[-1]
+        mutators, critic = common.round_pass_workers(meta, p)
+        stop(f"`{name}` is not a worker of {rid} pass {p} (mutators: {', '.join(mutators) or 'none'}; critic: "
+             f"{critic or 'none'}). Fork only the names the round was opened with.")
+    if not (rdir / files["brief"]).is_file():
+        stop(f"{(rdir / files['brief']).relative_to(workspace).as_posix()} does not exist; ra_ideas.py open writes it.")
+
+    def rel(f: str) -> str:
+        return (rdir / f).relative_to(workspace).as_posix()
+
+    return {"round": rid, "pass": files["pass"], "role": files["role"], "brief": rel(files["brief"]),
+            "context": rel("CONTEXT.md"), "out": rel(files["out"])}
+
+
+def idea_packet(idea: Dict[str, Any], name: str, platform: str) -> str:
+    """The fork packet of an idea-round worker: its brief and CONTEXT.md by path, nothing from the manager."""
+    return (
+        f"# RA IDEA ROUND FORK - {idea['round']} - {name}\n\n"
+        f"You are `{name}`, the {idea['role']} of idea round {idea['round']} (pass {idea['pass']}). You start fresh: "
+        "no code snapshot and no notes from the manager come with this packet.\n\n"
+        "Read these in full, in this order, then do exactly what the brief says (it names anything else you read):\n"
+        f"1. `{idea['brief']}`: your brief: the rules, the format, the one file you write.\n"
+        f"2. `{idea['context']}`: the project, as bare facts.\n\n"
+        f"Write only `{idea['out']}`. Every path is relative to the workspace root, the folder that holds `research/`.\n\n"
+        f"- **Subagent Identifier**: `{name}`\n"
+        f"- **Forked Timestamp**: `{now_iso()}`\n"
+        f"- **Target Platform**: `{platform}`\n"
+        f"- **Required Report Output Path**: `{idea['out']}`\n"
+    )
+
+
+def idea_report(common: Any, workspace: Path, name: str, idea: Dict[str, Any], given: Optional[Path]) -> Path:
+    """The round file an idea worker hands back with COMPLETED. Exits 1 when it is missing or another file was
+    given, or when a mutator's file does not answer the idea-handover questions."""
+    out, rel = workspace / idea["out"], idea["out"]
+    again = (f"  Then re-run: ra_context_harness.py return-baton --workspace . --subagent {name} --status COMPLETED "
+             f"--report-file {rel}")
+    if given is not None and given != out.resolve():
+        emit(f"[RA CONTEXT HARNESS BLOCKED] `{name}` is the {idea['role']} of idea round {idea['round']}: its report is "
+             f"`{rel}`, the file its brief names, not `{given.relative_to(workspace).as_posix()}`.\n{again}", sys.stderr)
+        sys.exit(1)
+    if not out.is_file():
+        emit(f"[RA CONTEXT HARNESS BLOCKED] `{name}` has not written `{rel}`. The worker writes it, as its brief "
+             f"`{idea['brief']}` says; a --summary does not stand in for it.\n"
+             f"  If the worker is gone, re-dispatch it, or return the baton with --status FAILED --summary \"<why>\".",
+             sys.stderr)
+        sys.exit(1)
+    if idea["role"] != "mutator" or common is None:
+        return out
+    problems = common.handover_problems(out.read_text(encoding="utf-8-sig", errors="replace"), "idea-handover")
+    if problems:
+        emit(f"[RA CONTEXT HARNESS BLOCKED] `{name}`'s IDEAS file is not accepted yet:\n"
+             + "\n".join(f"  - {p}" for p in problems)
+             + f"\n  TO FIX, in one try: the worker `{name}` adds the heading `## Handover answers` to `{rel}` with every "
+             "numbered answer below.\n"
+             "  If the worker is gone, re-dispatch it: an idea worker's file is its own; the manager does not write in it.\n"
+             + again, sys.stderr)
+        emit(common.render_injection("idea-handover", worker=name, round=idea["round"]), sys.stderr)
+        sys.exit(1)
+    return out
+
+
 def cmd_fork(args: argparse.Namespace) -> None:
+    if args.ideas:
+        extra = [flag for flag, val in (("--snapshots", args.snapshots), ("--base-session", args.base_session)) if val]
+        if extra:
+            emit(f"[RA CONTEXT HARNESS BLOCKED] An idea-round worker starts fresh: no code snapshot, no inherited "
+                 f"session. Drop {', '.join(extra)}.", sys.stderr)
+            sys.exit(1)
+    else:
+        missing = [flag for flag, val in (("--snapshots", args.snapshots), ("--task", args.task)) if not val]
+        if missing:
+            emit(f"[RA CONTEXT HARNESS ERROR] fork needs {' and '.join(missing)} "
+                 "(or --ideas <round> --subagent <worker> for an idea-round worker).", sys.stderr)
+            sys.exit(2)
     workspace = Path(args.workspace).resolve()
     sdir = get_snapshots_dir(workspace)
     reg = load_registry(workspace)
@@ -539,6 +630,7 @@ def cmd_fork(args: argparse.Namespace) -> None:
         if common is not None:
             emit(common.render_injection("before-other-agent", agent=platform, identity=ident["agent"]), sys.stderr)
         sys.exit(1)
+    idea = idea_worker(common, workspace, args.ideas, slugify(args.subagent)) if args.ideas else None
 
     # 1-Concurrency Baton Check: Do not allow overlapping subagents unless --parallel is explicitly passed
     active_baton = reg.get("active_baton", "MAIN_ORCHESTRATOR")
@@ -552,7 +644,8 @@ def cmd_fork(args: argparse.Namespace) -> None:
         )
         sys.exit(1)
 
-    pending = common.review_pending(workspace) if common is not None else []
+    # An OPEN idea round's workers wait for `ra_ideas.py register`, their review meeting.
+    pending = [w for w, _ in common.reviews_owed(workspace)[0]] if common is not None else []
     if pending:
         n = len(common.lab_reviews(workspace)) + 1
         print(
@@ -573,7 +666,8 @@ def cmd_fork(args: argparse.Namespace) -> None:
         )
         sys.exit(1)
     task_type = args.task_type.upper()
-    raw_task = args.task
+    # An idea worker's task is its brief; --task is kept as a registry label only.
+    raw_task = args.task or [f"{idea['role']} of idea round {idea['round']}: {idea['brief']}"]
     if isinstance(raw_task, list):
         if len(raw_task) > 1 and task_type == "REAL_RD" and not args.allow_multi_step:
             print(
@@ -601,7 +695,7 @@ def cmd_fork(args: argparse.Namespace) -> None:
             )
             sys.exit(1)
 
-    requested_ids = list(dict.fromkeys(slugify(sid) for sid in args.snapshots))
+    requested_ids = list(dict.fromkeys(slugify(sid) for sid in args.snapshots or []))
 
     # Validate every snapshot before charging any, so an aborted fork leaves the registry untouched.
     missing = [sid for sid in requested_ids if sid not in snaps]
@@ -650,7 +744,7 @@ def cmd_fork(args: argparse.Namespace) -> None:
             compiled_sections.append(snap_file.read_text(encoding="utf-8"))
 
     fork_file = sdir / "forks" / f"FORK_{subagent_name}.md"
-    report_file = sdir / "reports" / f"REPORT_{subagent_name}.md"
+    report_file = workspace / idea["out"] if idea else sdir / "reports" / f"REPORT_{subagent_name}.md"
     rel_fork = fork_file.relative_to(workspace).as_posix()
     rel_report = report_file.relative_to(workspace).as_posix()
 
@@ -662,7 +756,7 @@ def cmd_fork(args: argparse.Namespace) -> None:
     cli_lines = [
         (p, build_platform_fork_instructions(
             p, subagent_name, rel_fork, rel_report, base_session_id, model,
-            workspace=Path(os.path.abspath(args.workspace)), discover_session=(p == platform),
+            workspace=Path(os.path.abspath(args.workspace)), discover_session=(p == platform and idea is None),
         )[p])
         for p in shown for model in cli_models(common, workspace, p, args.model)
     ]
@@ -672,7 +766,7 @@ def cmd_fork(args: argparse.Namespace) -> None:
     # so that llama.cpp (`--cache-reuse`), OpenAI Prefix Caching, Anthropic Prompt Caching,
     # and Gemini Context Caching reuse the pre-computed GPU KV-cache without recomputation.
     # All dynamic per-subagent fields (subagent_name, timestamp, task_desc) go in Section 2 at the suffix!
-    fork_packet = (
+    fork_packet = idea_packet(idea, subagent_name, platform) if idea else (
         "# RA SHARED CONTEXT SNAPSHOT PREFIX (IMMUTABLE KV-CACHE PREFIX)\n\n"
         "> **Strict Subagent Context-Control Rules**:\n"
         "> 1. **Do NOT re-read files already summarized in Section 1** — this context was forked to you so you do not waste tokens re-discovering the project.\n"
@@ -714,6 +808,8 @@ def cmd_fork(args: argparse.Namespace) -> None:
         "task_type": task_type,
         "task": task_desc[:300],
     }
+    if idea:
+        outstanding[subagent_name]["ideas"] = idea
     if base_session_id and base_session_id != ident["session"]:
         owners[base_session_id] = subagent_name
     reg["active_baton"] = f"SUBAGENT:{subagent_name}"
@@ -723,11 +819,17 @@ def cmd_fork(args: argparse.Namespace) -> None:
     print("=" * 78)
     print(f"  RA CONTEXT FORK READY -> SUBAGENT: `{subagent_name}` (PLATFORM: {platform.upper()})")
     print("=" * 78)
-    print(f"  Forked Brief File   : {rel_fork} (Token 0..N Prefix-Cache Aligned)")
+    print(f"  Forked Brief File   : {rel_fork}" + ("" if idea else " (Token 0..N Prefix-Cache Aligned)"))
     print(f"  Subagent Report Out : {rel_report}")
     # No session id here: a native sub-agent tool would reuse it (the 2026-11-11 case); granted CLI lines carry their own.
     print("  Worker Session      : fresh (the brief file carries the context)")
-    print(f"  Inherited Snapshots : {', '.join(requested_ids)}")
+    print(f"  Inherited Snapshots : {', '.join(requested_ids) or 'none'}")
+    if idea:
+        print(f"  Idea Round          : {idea['round']} pass {idea['pass']}, {idea['role']} `{subagent_name}`")
+        print(f"  Worker Brief        : {idea['brief']}")
+        print(f"  Round Context       : {idea['context']}")
+        if args.task:
+            print("  Your --task text    : a registry label only; the worker gets its brief, not your words")
     print(f"  Task Classification : {task_type}")
     print(f"  Active Execution    : BATON PASSED TO `{subagent_name}` (Main Agent waits for report)")
     print("-" * 78)
@@ -779,7 +881,10 @@ def cmd_return_baton(args: argparse.Namespace) -> None:
     report_summary = (args.summary or "").strip()
 
     common = lab()
-    if status == "COMPLETED" and common is not None:
+    idea = outstanding[subagent_name].get("ideas") if isinstance(outstanding[subagent_name], dict) else None
+    if idea and status == "COMPLETED":
+        report_path = idea_report(common, workspace, subagent_name, idea, report_path if args.report_file else None)
+    elif status == "COMPLETED" and common is not None:
         shown = report_path.read_text(encoding="utf-8-sig", errors="replace") if report_path.exists() else report_summary
         problems = common.handover_problems(shown)
         if problems:
@@ -861,6 +966,9 @@ def cmd_return_baton(args: argparse.Namespace) -> None:
     board = common.render_board(workspace, "full")
     if board:
         print(board)
+    if idea and subagent_name in common.open_round_workers(workspace):
+        print(f"  {common.round_workers_line(workspace, [subagent_name])} Fork the round's next worker, if one is left.")
+        return
     n = len(common.lab_reviews(workspace)) + 1
     print(f"  REVIEW MEETING before the next fork - write research/reviews/REVIEW_{n}.md:")
     emit(common.render_review_meeting(workspace))
@@ -1075,16 +1183,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--id",
         dest="snapshots",
         nargs="+",
-        required=True,
-        help="Snapshot ID(s) to fork into this subagent",
+        default=None,
+        help="Snapshot ID(s) to fork into this subagent (required unless --ideas)",
     )
     p_fork.add_argument(
         "--task",
         "--tasks",
         dest="task",
         nargs="+",
-        required=True,
-        help="Bounded task description for this subagent",
+        default=None,
+        help="Bounded task description for this subagent (required unless --ideas)",
+    )
+    p_fork.add_argument(
+        "--ideas",
+        default=None,
+        metavar="ROUND",
+        help="Idea round id (e.g. R001): fork one of its named workers fresh, with its brief and CONTEXT.md, no snapshot",
     )
     p_fork.add_argument(
         "--task-type",

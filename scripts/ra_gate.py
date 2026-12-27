@@ -26,7 +26,32 @@ from ra_common import (  # noqa: E402
     DEFAULT_MAX_ROUNDS_PER_APPROACH,
     DIRECTIVES_HEADER,
     FAMILY_RE,
+    OFF_CORE_LIMIT,
+    PLAIN_SUMMARY_LINE,
+    PLAIN_SUMMARY_MIN,
+    USER_WORDS,
+    USER_WORDS_HINTS,
+    _clip,
+    _read_text,
+    _WHOLE_PLACEHOLDER_RE,
+    _served,
+    append_decision,
     brick_status,
+    inventory_filled,
+    is_inventory_populated,
+    need_map_problems,
+    read_need_map,
+    core_needs,
+    core_status,
+    wall_round_command,
+    plain_summary_check,
+    tell_text,
+    utf8_console,
+    list_rounds,
+    load_round,
+    new_hypothesis_cmd,
+    unused_survivors,
+    workspace_kind,
     decision_waiver,
     scorer_drift,
     seal_scorer,
@@ -71,13 +96,14 @@ from ra_common import (  # noqa: E402
     hash_protected_node,
     lab_reviews,
     metric_rule,
-    pending_reviews_detail,
     quoted_score,
     raw_sha256,
     read_directives,
     read_text_normalised,
     record_review,
     render_board,
+    reviews_owed,
+    round_workers_line,
     rule_cap,
     rule_has_numbers,
     sb_all_scores,
@@ -86,6 +112,7 @@ from ra_common import (  # noqa: E402
     sb_lock_instructions,
     resolve_identity,
     sb_summary,
+    snapshot_registry,
     spec_path,
     unseen_target_met,
     verify_protected_node,
@@ -246,6 +273,16 @@ def reason_problem(text: str, flag: str, min_len: int = 30) -> Optional[str]:
     return None
 
 
+def user_words_problem(text: str, flag: str, min_len: int = 10) -> Optional[str]:
+    """reason_problem for the user's own words, refusing a hint's placeholder (USER_WORDS_HINTS) copied as printed.
+    Other angle brackets pass: real words may hold a tag or a generic (`<div>`, `Vec<u32>`)."""
+    t = (text or "").strip()
+    hint = next((h for h in USER_WORDS_HINTS if h in t.lower()), "") or (t if _WHOLE_PLACEHOLDER_RE.match(t) else "")
+    if hint:
+        return f"`{flag}` holds the placeholder `{hint}`: put the user's real words there."
+    return reason_problem(text, flag, min_len)
+
+
 def numbers_line(sr: Dict[str, Any]) -> str:
     return (
         f"`{sr.get('metric') or '?'}` target {fmt_score(sr.get('target'))}, min-gain {fmt_score(sr.get('min_gain'))}, "
@@ -389,7 +426,12 @@ def load_state(workspace: Path, auto_init: bool = False) -> Dict[str, Any]:
     sp = get_state_path(workspace)
     if not sp.exists():
         if auto_init:
-            return ensure_initialized(workspace)
+            # The map/debug auto-init (map-context and friends): a bug has a culprit, not an idea round.
+            state = ensure_initialized(workspace)
+            if "workspace_kind" not in state:
+                state["workspace_kind"] = "fix"
+                save_state(workspace, state)
+            return state
         print(
             "[RA GATE] ERROR: Research repository not initialized. Run `ra_gate.py init --workspace .` first.",
             file=sys.stderr,
@@ -640,6 +682,7 @@ def print_context_refresh(workspace: Path, state: Dict[str, Any]) -> None:
         print("        `new-hypothesis` is LOCKED until you pass the user's own words:")
         print("        `ra_gate.py new-hypothesis ... --user-approved \"<what the user said>\"`")
         print("-" * 78)
+        _user_update()
 
     if protected_nodes:
         print("  PROTECTED WORKING NODES (`Symptom != Culprit` — DO NOT MODIFY THESE):")
@@ -690,8 +733,12 @@ def cmd_init(args: argparse.Namespace) -> None:
     rdir = get_research_dir(workspace)
     agent_id = _agent(args)
     state = ensure_initialized(workspace, agent_id=agent_id, claimed=_claimed(args).get("agent_claimed"))
+    changed = state.get("workspace_kind") != "lab"  # init makes a lab, also of a fix workspace
+    state["workspace_kind"] = "lab"
     if args.project_name and state.get("project_name") != args.project_name.strip():
         state["project_name"] = args.project_name.strip()
+        changed = True
+    if changed:
         save_state(workspace, state)
     print(f"[RA GATE] Initialized research repository at: {rdir}")
     print_context_refresh(workspace, state)
@@ -704,6 +751,42 @@ def _inject(moment: str, stream: Any = None, **facts: Any) -> None:
     stream.flush()
     stream.buffer.write((render_injection(moment, **facts).rstrip("\n") + "\n").encode("utf-8", "replace"))
     stream.buffer.flush()
+
+
+_USER_UPDATE_SHOWN = False
+
+
+def _user_update() -> None:
+    """Remind the manager how to talk to the user; at most once per command run, on stdout."""
+    global _USER_UPDATE_SHOWN
+    if not _USER_UPDATE_SHOWN:
+        _USER_UPDATE_SHOWN = True
+        _inject("user-update")
+
+
+def ask_user_error(msg: str, code: int = 2) -> None:
+    """gate_error for a refusal that tells the manager to ask or consult the user: with the reminder."""
+    _user_update()
+    gate_error(msg, code)
+
+
+def plain_summary_refusal(report_path: Path, report_txt: str, action: str) -> Optional[str]:
+    """The refusal text when a report's `Plain summary` line cannot go through `action`; None when it is fine."""
+    status, value = plain_summary_check(report_txt)
+    if status == "ok" and reason_problem(value, "Plain summary", PLAIN_SUMMARY_MIN):
+        status = "filler"
+    if status == "ok":
+        return None
+    what = {
+        "no_line": "has no `Plain summary` line (the report was made before the template had one). Add this "
+                   f"line near the top, under the title, and fill it in:\n          {PLAIN_SUMMARY_LINE}",
+        "placeholder": "still has the template text in its `Plain summary` line.",
+        "filler": "has a `Plain summary` that looks like filler (repeated characters or one repeated word).",
+        "short": f"has a `Plain summary` shorter than {PLAIN_SUMMARY_MIN} characters.",
+    }[status]
+    return (f"[RA GATE] BLOCKED: cannot {action}: `{report_path}` {what}\n"
+            "          That line is what the user reads about this hypothesis: one or two sentences a person "
+            "outside the project can follow, saying what it tries and, once concluded, what happened.")
 
 
 def _session_start(workspace: Path, state: Dict[str, Any]) -> None:
@@ -1012,17 +1095,6 @@ def is_workflow_map_populated(rdir: Path) -> bool:
     return True
 
 
-INVENTORY_PLACEHOLDERS = ("<Asset / data / code / tool>", "| <part> |", "<input -> part -> part")
-
-
-def is_inventory_populated(rdir: Path) -> bool:
-    inv_path = rdir / "INVENTORY.md"
-    if not inv_path.exists():
-        return False
-    txt = inv_path.read_text(encoding="utf-8-sig")
-    return not any(p in txt for p in INVENTORY_PLACEHOLDERS)
-
-
 def ensure_inventory_file(rdir: Path) -> None:
     # Projects initialised before INVENTORY.md existed get the template on first gate check.
     inv_path = rdir / "INVENTORY.md"
@@ -1044,18 +1116,8 @@ def stop_rule_for(state: Dict[str, Any], hyp: str) -> bool:
     return any(sr.get("hypothesis") == hyp for sr in state.get("stop_rules", {}).values())
 
 
-def load_context_snapshot_registry(rdir: Path) -> Dict[str, Any]:
-    reg_path = rdir / "context_snapshots" / "SNAPSHOT_REGISTRY.json"
-    if not reg_path.exists():
-        return {}
-    try:
-        return json.loads(reg_path.read_text(encoding="utf-8-sig"))
-    except Exception:
-        return {}
-
-
 def has_reusable_context_snapshot(rdir: Path) -> bool:
-    reg = load_context_snapshot_registry(rdir)
+    reg = snapshot_registry(rdir.parent)
     snaps = reg.get("snapshots", {})
     return any(
         s.get("status") == "ACTIVE" and s.get("tier") in ("BASE_FRAMEWORK", "WORKFLOW_SLICE")
@@ -1068,7 +1130,7 @@ def verify_subagent_fork_and_baton(rdir: Path, state: Optional[Dict[str, Any]] =
     # A worker dispatched with the native sub-agent tool and reviewed in a meeting is delegation too.
     if any(r.get("workers") for r in ((state or {}).get("lab") or {}).get("reviews") or []):
         return issues
-    reg = load_context_snapshot_registry(rdir)
+    reg = snapshot_registry(rdir.parent)
     if not reg:
         issues.append(
             "No Context Snapshot Registry found (`research/context_snapshots/SNAPSHOT_REGISTRY.json`). "
@@ -1094,6 +1156,174 @@ def verify_subagent_fork_and_baton(rdir: Path, state: Optional[Dict[str, Any]] =
     return issues
 
 
+def round_of(workspace: Path, state: Dict[str, Any], hyp: Optional[str]) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """(round id, ROUND.json) of a hypothesis opened with --ideas; ("", None) for any other, (id, None) if unreadable."""
+    rid = str(((state.get("idea_source") or {}).get(hyp or "") or {}).get("round") or "")
+    if not rid:
+        return "", None
+    try:
+        return rid, load_round(workspace, rid)[1]
+    except KeyError:
+        return rid, None
+
+
+def next_survivor(workspace: Path, state: Dict[str, Any], hyp: Optional[str]) -> str:
+    """The round's first unused survivor that hyp is not building ("" when hyp has no round or none is left).
+    Building = on hyp's scoreboard (the locked family too); with an empty board, the first survivor (row A)."""
+    meta = round_of(workspace, state, hyp)[1]
+    if meta is None:
+        return ""
+    families = [str(s["family"]) for s in unused_survivors(state, meta)]
+    building = set(sb_get(state, hyp or "", create=False)["approaches"]) or {approach_key(f) for f in families[:1]}
+    return next((f for f in families if approach_key(f) not in building), "")
+
+
+_NEW_ROUND_CMD = ("`ra_ideas.py open --workspace . --slug <name> --question \"how do we make <this part of the idea> "
+                  "work?\" --seed \"<the kill reasons>\" --mutators <a> [b c] --critic <d>`")
+
+
+def hypothesis_source(workspace: Path, state: Dict[str, Any], args: argparse.Namespace, hyp_id: str, slug: str,
+                      rerun: bool, ts: str) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Where a new hypothesis comes from: (state["idea_source"] entry, the round's ROUND.json), or (None, None).
+    On a lab it must come from a registered round's survivor or the user's words; a fix workspace or rerun is exempt."""
+    rid = (args.ideas or "").strip().upper()
+    stored = (state.get("idea_source") or {}).get(f"{hyp_id}_{slug}") if rerun else None
+    if stored and (rid or args.user_idea is not None):
+        # A rerun keeps its source: swapping it would switch the round's checks and defaults off.
+        if (rid and stored.get("round") == rid) or (args.user_idea or "").strip() == stored.get("user_idea"):
+            return None, None
+        was = (f"idea round `{stored['round']}`" if stored.get("round")
+               else f"the user's words (\"{_clip(stored.get('user_idea', ''), 60)}\")")
+        gate_error(f"[RA GATE] BLOCKED: `{hyp_id}_{slug}` came from {was}; a rerun cannot change where it came from.\n"
+                   "          Conclude it and open a new hypothesis from the other source.", 1)
+    if args.user_idea is not None:
+        problem = user_words_problem(args.user_idea, "--user-idea")
+        if problem:
+            gate_error(f"[RA GATE] BLOCKED: `--user-idea` is the user's own words for this idea, verbatim. {problem}", 1)
+        return {"user_idea": args.user_idea.strip(), "at": ts}, None
+    if rid:
+        try:
+            rdir, meta = load_round(workspace, rid)
+        except KeyError:
+            known = ", ".join(str(m.get("id")) for m in list_rounds(workspace)) or "none yet"
+            gate_error(f"[RA GATE] BLOCKED: there is no idea round `{rid}` (rounds here: {known}).", 1)
+        status = meta.get("status")
+        if status == "OPEN":
+            gate_error(f"[RA GATE] BLOCKED: idea round `{rid}` is OPEN; only a REGISTERED round's survivors start a "
+                       f"hypothesis. Register it first: `ra_ideas.py register --workspace . --round {rid}`.", 1)
+        if status != "REGISTERED" or not unused_survivors(state, meta):
+            why = (f"is {status}" if status != "REGISTERED"
+                   else "has no unused survivor (each was raced or retired, or none survived)")
+            gate_error(
+                f"[RA GATE] BLOCKED: idea round `{rid}` {why}.\n"
+                "          Open a new round seeded with its kill reasons (`dead` and `build_targets` in "
+                f"{workspace_rel(workspace, rdir / 'ROUND.json')}, and its CRITIQUE files):\n"
+                f"          {_NEW_ROUND_CMD}",
+                1,
+            )
+        return {"round": rid}, meta
+    if rerun or workspace_kind(workspace, state) != "lab":
+        return None, None
+    left = [f"{m.get('id')} ({len(unused_survivors(state, m))} left)" for m in list_rounds(workspace)
+            if m.get("status") == "REGISTERED" and unused_survivors(state, m)]
+    gate_error(
+        f"[RA GATE] BLOCKED: on a lab, `{hyp_id}_{slug}` starts from an idea round's survivor or from the user's own "
+        "words.\n"
+        f"          From a round : `ra_gate.py new-hypothesis --id {hyp_id} --slug {slug} --ideas <R00n>` "
+        f"(registered rounds with survivors left: {', '.join(left) or 'none'})\n"
+        f"          From the user: `ra_gate.py new-hypothesis --id {hyp_id} --slug {slug} --user-idea \"{USER_WORDS}\"`\n"
+        "          No round yet : `ra_ideas.py open --workspace . --slug <name> --question \"how do we make <this part "
+        "of the idea> work?\" --mutators <a> [b c] --critic <d>`, then `ra_ideas.py register --round <R00n>`.",
+        1,
+    )
+    return None, None
+
+
+_SWEEP_TEMPLATE_ROWS_RE = re.compile(
+    r"^\| A \| <approach family A>.*\n\| B \| <approach family B>.*\n\| C \| <approach family C>.*\n", re.MULTILINE
+)
+
+
+def prefill_sweep(report: str, rid: str, survivors: List[Dict[str, Any]], obvious: List[Dict[str, Any]]) -> str:
+    """The REPORT.md template with its blank Option Sweep rows replaced by the round's unused survivors."""
+    rows = []
+    for i, s in enumerate(survivors):
+        label = chr(ord("A") + i) if i < 26 else str(i + 1)
+        rows.append(f"| {label} | {s.get('family')} | {_table_cell(_clip(s.get('predicts', ''), 140))} | - | - | "
+                    f"{'YES' if i < 3 else 'LATER'} |")
+    fits = [o for o in obvious if o.get("fits", True)]
+    rows += [f"| base{i + 1 if i else ''} | OBVIOUS: {_table_cell(_clip(o.get('text', ''), 100))} | - | - | - "
+             "| baseline |" for i, o in enumerate(fits)]
+    notes = [f"- **Idea round**: {rid}"]
+    notes += [f"- **Not doing**: {_clip(o.get('text', ''), 140)}" for o in obvious if not o.get("fits", True)]
+    block = "\n".join(rows) + "\n\n" + "\n".join(notes) + "\n"
+    filled, n = _SWEEP_TEMPLATE_ROWS_RE.subn(lambda _: block, report, count=1)
+    if not n:
+        print(f"[RA GATE] NOTE: the REPORT template has no blank sweep rows; copy {rid}'s survivors into Section 3 "
+              f"by hand (`ra_ideas.py show --round {rid}`).", file=sys.stderr)
+    return filled
+
+
+def _map_lines(rows: List[Dict[str, Any]]) -> str:
+    return "\n".join(f"            {r['id']}  {_clip(r['need'], 70)}" for r in rows)
+
+
+def compass_check(workspace: Path, state: Dict[str, Any], args: argparse.Namespace, round_meta: Optional[Dict[str, Any]],
+                  approved: bool) -> Dict[str, Any]:
+    """On a lab, every new hypothesis serves a need of the need map (INVENTORY.md section 0): the record
+    {"needs", "on_core", "because"}. Refuses (nothing written yet) when the map is invalid, the need is missing or
+    unknown, an off-core one has no reason, or it would be the third off-core one in a row."""
+    problems = need_map_problems(workspace)
+    if problems:
+        inv = _read_text(get_research_dir(workspace) / "INVENTORY.md")
+        note = ""
+        if re.search(r"^##\s+0\.", inv, re.MULTILINE) and not read_need_map(workspace):
+            note = "\n          Turn the existing section 0 into the table; keep its content."
+        gate_error("[RA GATE] BLOCKED: a lab needs its need map before the next hypothesis "
+                   "(research/INVENTORY.md section 0):\n          " + "\n          ".join(problems) + note, 1)
+    rows = read_need_map(workspace)
+    by_id = {r["id"]: r for r in rows}
+    asked = args.serves or (round_meta or {}).get("need") or ""
+    ids = [t.strip().upper() for t in asked.split(",") if t.strip()]
+    if not ids:
+        gate_error("[RA GATE] BLOCKED: on a lab every hypothesis says which need it serves: add `--serves N-xx` "
+                   "(or `--ideas` from a round opened with --need).\n          The needs on the map:\n"
+                   + _map_lines(rows), 1)
+    unknown = [i for i in ids if i not in by_id]
+    if unknown:
+        gate_error(f"[RA GATE] BLOCKED: `--serves` names {', '.join(unknown)}, which is not on the need map.\n"
+                   "          The needs on the map:\n" + _map_lines(rows), 1)
+    # The gate records the claim, it cannot verify it; the board's `last worked` and MAP MISMATCH show a false one.
+    on_core = any(by_id[i]["core"] for i in ids)
+    because = (args.because or "").strip()
+    if not on_core:
+        problem = reason_problem(because, "--because", 20)
+        if problem:
+            gate_error("[RA GATE] BLOCKED: this hypothesis serves no CORE need, so say what it unblocks: "
+                       f"`--because \"<why the core cannot move without this, now>\"`.\n          ({problem})", 1)
+        if int(state.get("off_core_streak") or 0) >= OFF_CORE_LIMIT and not approved:
+            core = core_status(workspace, state)
+            gate_error(
+                f"[RA GATE] BLOCKED: the last {OFF_CORE_LIMIT} hypotheses did not serve the core, and this one does not "
+                "either.\n          The core:\n"
+                + "\n".join(f"            {c['id']}  {_clip(c['need'], 70)} | {c['state']}" for c in core)
+                + "\n          Two ways forward:\n"
+                f"            1. open a hypothesis on the core: `new-hypothesis ... --serves {core[0]['id']}`\n"
+                f"            2. the core is stuck: `{wall_round_command(core[0]['id'])}`\n"
+                "          Or the user's own words: `new-hypothesis ... --user-approved \"<what they said>\"`.", 1)
+    return {"needs": ids, "on_core": on_core, "because": because}
+
+
+def need_update_note(workspace: Path, state: Dict[str, Any], hyp: str) -> str:
+    """The line `conclude` and `graduate` print asking for the need-map rows to be updated ("" when hyp served none)."""
+    rec = _served(state).get(hyp)
+    if not rec:
+        return ""
+    rows = {r["id"]: r for r in read_need_map(workspace)}
+    served = ", ".join(f"{i} {_clip(rows[i]['need'], 70)}" if i in rows else i for i in rec.get("needs") or [])
+    return f"Update the need map (research/INVENTORY.md section 0): {served}"
+
+
 def cmd_new_hypothesis(args: argparse.Namespace) -> None:
     workspace = Path(args.workspace).resolve()
     state = load_state(workspace)
@@ -1105,7 +1335,7 @@ def cmd_new_hypothesis(args: argparse.Namespace) -> None:
     ts = now_iso()
     fals_count = state.get("consecutive_falsifications", 0)
     approval = (args.user_approved or "").strip()
-    approved = bool(approval) and reason_problem(approval, "--user-approved", min_len=10) is None
+    approved = bool(approval) and user_words_problem(approval, "--user-approved") is None
     hyp_id = sanitize_token(args.id).upper()
     slug = sanitize_token(args.slug.strip().lower().replace(" ", "_"))
     if not hyp_id or not slug:
@@ -1130,9 +1360,9 @@ def cmd_new_hypothesis(args: argparse.Namespace) -> None:
             1,
         )
     if fals_count >= 5:
-        problem = reason_problem(approval, "--user-approved", min_len=10)
+        problem = user_words_problem(approval, "--user-approved")
         if problem:
-            gate_error(
+            ask_user_error(
                 f"[RA GATE] BLOCKED: {fals_count} consecutive hypotheses FALSIFIED. Stop the autonomous loop, present\n"
                 "          the Lab Reports to the user, and ask whether to continue or pivot the direction.\n"
                 "          Then pass their exact words: `new-hypothesis ... --user-approved \"<what the user said>\"`.\n"
@@ -1150,8 +1380,12 @@ def cmd_new_hypothesis(args: argparse.Namespace) -> None:
             "          `new-hypothesis ... --user-approved \"<what they said>\"`.",
             1,
         )
+    source, round_meta = hypothesis_source(workspace, state, args, hyp_id, slug, rerun, ts)
     if full_id != f"{args.id.strip().upper()}_{args.slug.strip().lower().replace(' ', '_')}":
         print(f"[RA GATE] NOTE: id/slug sanitised to `{full_id}` (only [A-Za-z0-9_-] allowed).", file=sys.stderr)
+    serves = None
+    if not rerun and workspace_kind(workspace, state) == "lab":
+        serves = compass_check(workspace, state, args, round_meta, approved)
     parent_id = sanitize_token(args.parent or "") or "NONE"
     if open_hyp and not rerun:
         state.setdefault("parked_hypotheses", []).append(
@@ -1194,12 +1428,16 @@ def cmd_new_hypothesis(args: argparse.Namespace) -> None:
             .replace("{{AGENT_ID}}", agent_id)
             .replace("{{TIMESTAMP}}", ts)
         )
+        if round_meta is not None:
+            content = prefill_sweep(content, source["round"], unused_survivors(state, round_meta),
+                                    round_meta.get("obvious") or [])
         report_path.write_text(content, encoding="utf-8")
 
     # Always enter Stage 1 (Workflow & Context Mapping) first unless WORKFLOW_MAP.md is populated AND a context snapshot exists
     next_stage = (
         "STAGE_2_HYPOTHESIS_FORMULATION"
-        if (is_workflow_map_populated(rdir) and is_inventory_populated(rdir) and has_reusable_context_snapshot(rdir))
+        if (is_workflow_map_populated(rdir)
+            and is_inventory_populated(rdir, workspace_kind(workspace, state)) and has_reusable_context_snapshot(rdir))
         else "STAGE_1_WORKFLOW_AND_CONTEXT_MAPPING"
     )
 
@@ -1210,6 +1448,15 @@ def cmd_new_hypothesis(args: argparse.Namespace) -> None:
                 f"| `{ts}` | `{hyp_id}` | `{parent_id}` | `{agent_id}` | `{next_stage}` "
                 f"| Initialized `{full_id}` | `hypotheses/{full_id}/REPORT.md` |\n"
             )
+    if serves is not None:
+        state.setdefault("serves", {}).pop(full_id, None)  # reopened: moves to the end (order = "hypotheses ago")
+        state["serves"][full_id] = serves
+        state["off_core_streak"] = 0 if serves["on_core"] else int(state.get("off_core_streak") or 0) + 1
+    if source is not None:
+        state.setdefault("idea_source", {})[full_id] = source
+        if "user_idea" in source:
+            append_lab_log_row(rdir, ts, f"| `{full_id}` | `{parent_id}` | `{agent_id}` | `USER_IDEA` "
+                                         f"| User: \"{_table_cell(source['user_idea'])}\" | `-` |")
 
     if rerun:
         # Re-running the open hypothesis (e.g. to add --brick) keeps its stage and audits.
@@ -1258,9 +1505,18 @@ def cmd_advance(args: argparse.Namespace) -> None:
             )
             sys.exit(1)
         ensure_inventory_file(rdir)
-        if not is_inventory_populated(rdir):
+        kind = workspace_kind(workspace, state)
+        if not is_inventory_populated(rdir, kind):
+            problems = need_map_problems(workspace) if kind == "lab" and inventory_filled(rdir) else []
+            if problems:
+                print("[RA GATE] BLOCKED: the need map (`research/INVENTORY.md` section 0) is not valid:\n"
+                      + "".join(f"          - {p}\n" for p in problems[:5])
+                      + "          Section 0 lists every need of the idea; core needs are backed by the user's words.",
+                      file=sys.stderr)
+                sys.exit(1)
             print(
                 "[RA GATE] BLOCKED: `research/INVENTORY.md` is not filled in. Before any hypothesis:\n"
+                "          0. On a lab, fill section 0, the need map: every need of the idea, core ones backed by the user's words.\n"
                 "          1. Take stock of EVERY asset, dataset, dump and tool already provided (open them).\n"
                 "          2. Triage parts KNOWN vs UNKNOWN (KNOWN needs evidence it fits this project).\n"
                 "          3. Define the brick: the crudest end-to-end version that runs, and its status.",
@@ -1290,9 +1546,10 @@ def cmd_advance(args: argparse.Namespace) -> None:
             )
             sys.exit(1)
         if not active_hyp:
+            cmd = new_hypothesis_cmd(workspace_kind(workspace, state), "H001", "<name>")
             print(
                 "[RA GATE] Stage 1 checks passed (WORKFLOW_MAP.md, INVENTORY.md, Context Snapshot). There is no hypothesis\n"
-                "          to advance yet. NEXT STEP: `ra_gate.py new-hypothesis --id H001 --slug <name>` opens it in Stage 2."
+                f"          to advance yet. NEXT STEP: `{cmd}` opens it in Stage 2."
             )
             return
         state["current_stage"] = "STAGE_2_HYPOTHESIS_FORMULATION"
@@ -1327,6 +1584,10 @@ def cmd_advance(args: argparse.Namespace) -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
+        refusal = plain_summary_refusal(report_path, report_txt, "advance out of Stage 2")
+        if refusal:
+            print(refusal, file=sys.stderr)
+            sys.exit(1)
         missing = [p for p in OPTION_SWEEP_PLACEHOLDERS if p in report_txt]
         if "Option Sweep" not in report_txt:
             missing.append("Section 3 'Option Sweep, Baseline & Stop Rule' (copy it from the current HYPOTHESIS_REPORT.md template)")
@@ -1339,6 +1600,21 @@ def cmd_advance(args: argparse.Namespace) -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
+        rid, round_meta = round_of(workspace, state, active_hyp)
+        if rid and round_meta is None:
+            gate_error(f"[RA GATE] BLOCKED: `{active_hyp}` started from idea round `{rid}`, but research/ideas/ has no "
+                       f"readable {rid}_*/ROUND.json. Restore it from research/.trash/ or git.", 1)
+        if round_meta is not None:
+            gone = [str(s["family"]) for s in unused_survivors(state, round_meta)
+                    if not family_in_report(workspace, active_hyp, str(s["family"]))]
+            if gone:
+                gate_error(
+                    f"[RA GATE] BLOCKED: `{active_hyp}` started from idea round `{rid}`, and its unused survivor(s) "
+                    f"{', '.join(gone)} are no longer in REPORT.md Section 3.\n"
+                    "          Put each back as a sweep row (YES or LATER, with ceiling and cost). A survivor leaves the\n"
+                    "          sweep by being raced or retired (cold-review SWITCH, conclude), not by deleting its row.",
+                    1,
+                )
         stop_hint = (
             f"`ra_gate.py stop-rule --component <slug> --purpose \"...\" --success-criteria \"...\" "
             f"--max-rounds 2 --if-never-works \"<next family from the Option Sweep>\" "
@@ -1476,6 +1752,20 @@ def append_lab_log_row(rdir: Path, ts: str, cells: str) -> None:
         f.write(f"| `{ts}` {cells}\n")
 
 
+def print_need_update(workspace: Path, state: Dict[str, Any], hyp: str, wall: bool = False) -> None:
+    """After conclude/graduate: ask for the need-map rows to be updated; a falsified on-core hypothesis also gets
+    the wall-round command."""
+    note = need_update_note(workspace, state, hyp)
+    if not note:
+        return
+    print("          " + note)
+    rec = _served(state).get(hyp) or {}
+    core = [c["id"] for c in core_needs(workspace) if c["id"] in (rec.get("needs") or [])]
+    if wall and rec.get("on_core") and core:
+        print("          This was a try on the core. If the core is stuck, open a wall round:\n"
+              f"          {wall_round_command(core[0])}")
+
+
 def cmd_conclude(args: argparse.Namespace) -> None:
     workspace = Path(args.workspace).resolve()
     state = load_state(workspace)
@@ -1537,6 +1827,10 @@ def cmd_conclude(args: argparse.Namespace) -> None:
     hyp_dir = safe_research_path(rdir, "hypotheses", active_hyp)
     sandbox_dir = safe_research_path(rdir, "sandbox", active_hyp)
     report_path = hyp_dir / "REPORT.md"
+    if report_path.exists():  # only the open hypothesis's report is checked; older reports are left alone
+        refusal = plain_summary_refusal(report_path, read_md(report_path), f"conclude `{active_hyp}`")
+        if refusal:
+            gate_error(refusal, 1)
 
     # Files first, logs and state last: a crash part-way can simply be re-run.
     if report_path.exists():
@@ -1587,6 +1881,7 @@ def cmd_conclude(args: argparse.Namespace) -> None:
             f"Sandbox quarantined & moved to `{grave_rel}/`. Main codebase remains clean.\n"
             f"          Returned to STAGE_1_WORKFLOW_AND_CONTEXT_MAPPING to re-verify workflow context before next hypothesis."
         )
+        print_need_update(workspace, state, active_hyp, wall=True)
     else:
         state["consecutive_falsifications"] = 0
         state["current_stage"] = "STAGE_7_GRADUATION_REVIEW"
@@ -1595,7 +1890,9 @@ def cmd_conclude(args: argparse.Namespace) -> None:
             f"[RA GATE] Hypothesis `{active_hyp}` marked PROVEN! "
             f"Entered STAGE 7 (Graduation Review). Present the Lab Report to the user before merging."
         )
+        print_need_update(workspace, state, active_hyp)
 
+    _user_update()
     print_context_refresh(workspace, state)
 
 
@@ -1610,9 +1907,9 @@ def cmd_graduate(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     approval = (args.user_approved or "").strip()
-    problem = reason_problem(approval, "--user-approved", min_len=10)
+    problem = user_words_problem(approval, "--user-approved")
     if problem:
-        gate_error(
+        ask_user_error(
             "[RA GATE] BLOCKED: Graduation needs the user's sign-off on the Lab Report, quoted verbatim:\n"
             "          `ra_gate.py graduate --user-approved \"<the user's exact words>\"`\n"
             f"          ({problem})",
@@ -1670,6 +1967,8 @@ def cmd_graduate(args: argparse.Namespace) -> None:
     save_state(workspace, state)
     record_answers_used(workspace, ans, "before-graduation")
     print(f"[RA GATE] Graduated `{active_hyp}` into `research/library/GRADUATED_{active_hyp}.md`!")
+    print_need_update(workspace, state, active_hyp)
+    _user_update()
     print_context_refresh(workspace, state)
 
 
@@ -1824,6 +2123,9 @@ def cmd_stop_rule(args: argparse.Namespace) -> None:
     purpose = (args.purpose or (old or {}).get("purpose", "")).strip()
     success = (args.success_criteria or (old or {}).get("success_criteria", "")).strip()
     never = (args.if_never_works or (old or {}).get("if_never_works", "")).strip()
+    nxt = "" if never else next_survivor(workspace, state, state.get("active_hypothesis"))
+    if nxt:
+        never = f"next survivor: {nxt}"  # round-backed: the pivot is the round's next survivor
     if not purpose or not success or not never:
         print(
             "[RA GATE BLOCKED] Registering a Stop Rule requires all three:\n"
@@ -1877,9 +2179,9 @@ def cmd_stop_rule(args: argparse.Namespace) -> None:
             gate_error(f"[RA GATE BLOCKED] `--scorer`: not found: {', '.join(missing)}.")
         if scorer and sealed != scorer:
             approval = (args.user_approved or "").strip()
-            problem = reason_problem(approval, "--user-approved", min_len=10)
+            problem = user_words_problem(approval, "--user-approved")
             if problem:
-                gate_error(
+                ask_user_error(
                     f"[RA GATE BLOCKED] `{comp}`'s scorer changed since it was sealed "
                     f"({', '.join(scorer_drift(workspace, prev)) or 'different paths'}). A new ruler makes old scores\n"
                     "          meaningless, so it is the user's call. Show them what changed, then pass their words:\n"
@@ -2176,6 +2478,7 @@ def cmd_cold_review(args: argparse.Namespace) -> None:
     ts = now_iso()
     n = len(sb["cold_reviews"]) + 1
     moved_to = ""
+    defaulted = False
 
     if verdict == "CONTINUE":
         mine = [c for c in sb["cold_reviews"] if c.get("approach") == locked]
@@ -2193,9 +2496,15 @@ def cmd_cold_review(args: argparse.Namespace) -> None:
             ap["trend_floor"] = lock["projected"]
     elif verdict == "SWITCH":
         if not nxt:
+            nxt = approach_key(next_survivor(workspace, state, hyp))
+            defaulted = bool(nxt)
+        if not nxt:
             gate_error("[RA GATE] REFUSED: a SWITCH verdict needs `--next-approach <family>` (a family from the Option Sweep).")
         if not FAMILY_RE.match(nxt):
-            gate_error(f"[RA GATE] REFUSED: `--next-approach {args.next_approach}` must be [A-Za-z0-9_-] (e.g. template-reader).")
+            given = (f"idea round {round_of(workspace, state, hyp)[0]}'s next survivor `{nxt}` (the default for "
+                     "`--next-approach`)" if defaulted else f"`--next-approach {args.next_approach}`")
+            gate_error(f"[RA GATE] REFUSED: {given} must be [A-Za-z0-9_-] (e.g. template-reader). "
+                       "Pass `--next-approach <family>`.")
         if nxt == locked:
             gate_error(f"[RA GATE] REFUSED: `--next-approach` must differ from the locked approach `{locked}`.")
         nxt_status = (sb["approaches"].get(nxt) or {}).get("status")
@@ -2269,11 +2578,14 @@ def cmd_cold_review(args: argparse.Namespace) -> None:
         print(f"  `{locked}` is SWITCHED (any `run --approach {locked}` is refused). Lock cleared.")
         if moved_to:
             print(f"  Archived its sandbox folder to `{moved_to}/`.")
+        if defaulted:
+            rid = round_of(workspace, state, hyp)[0]
+            print(f"  No `--next-approach`: `{nxt}` is idea round {rid}'s next unused survivor.")
         print(f"  Next: build `research/sandbox/{hyp}/{nxt}/` and `run --approach {nxt}`.")
     else:
         print("  Runs stay LOCKED. Conclude this hypothesis FALSIFIED and open a new one whose goal is the end-to-end brick:")
         print("    ra_gate.py conclude --verdict FALSIFIED --issue \"...\" --workflow \"...\" --found \"...\"")
-        print("    ra_gate.py new-hypothesis --id <next> --slug <brick-slug>")
+        print(f"    {new_hypothesis_cmd(workspace_kind(workspace, state), '<next>', '<brick-slug>')}")
     print_scoreboard(workspace, state, hyp)
     print("=" * 78)
 
@@ -2282,7 +2594,6 @@ def cmd_decide(args: argparse.Namespace) -> None:
     """Record a decision the agent made itself instead of asking the user."""
     workspace = Path(args.workspace).resolve()
     state = load_state(workspace, auto_init=True)
-    rdir = get_research_dir(workspace)
     what, why = (args.what or "").strip(), (args.why or "").strip()
     for flag, val in (("--what", what), ("--why", why)):
         problem = reason_problem(val, flag, min_len=15)
@@ -2291,33 +2602,21 @@ def cmd_decide(args: argparse.Namespace) -> None:
     approval = (args.user_approved or "").strip()
     waiver = decision_waiver(f"{what}\n{why}")
     if waiver:
-        problem = reason_problem(approval, "--user-approved", min_len=10)
+        problem = user_words_problem(approval, "--user-approved")
         if problem:
-            gate_error(
+            ask_user_error(
                 f"[RA GATE BLOCKED] decide: this decision {waiver}. That waives a gate: the user's call, not yours.\n"
                 "          Tell them, then pass their words: `decide ... --user-approved \"<what they said>\"`.\n"
                 f"          Or don't waive it: conclude FALSIFIED, keep the target, run the review. ({problem})"
             )
     alts = [a.strip() for a in (args.alternatives or "").split(";") if a.strip()]
-    path = rdir / "DECISIONS.md"
-    existing = read_md(path) if path.exists() else "# Decisions - made and recorded by the agent instead of asking the user\n"
-    body = f"- **What**: {what}\n- **Why**: {why}\n" + (f"- **Alternatives**: {'; '.join(alts)}\n" if alts else "")
-    if approval:
-        body += f"- **User approved**: \"{approval}\"\n"
-    if body in existing:
+    n = append_decision(workspace, what, why, alts, lambda: _agent(args),
+                        state.get("active_hypothesis") or "GENERAL", approval)
+    if not n:
         print("[RA GATE] Decision already recorded in `research/DECISIONS.md` (no change).")
         return
-    ts = now_iso()
-    n = existing.count("\n## D-") + 1
-    hyp = state.get("active_hypothesis") or "GENERAL"
-    entry = f"\n## D-{n:03d} - {ts[:10]} ({hyp})\n- **When / Agent**: `{ts}` / `{_agent(args)}`\n" + body
-    rdir.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as f:
-        if not path.exists() or path.stat().st_size == 0:
-            f.write(existing)
-        f.write(entry)
     print(f"[RA GATE] Recorded D-{n:03d} in `research/DECISIONS.md`: {what}")
-    print("          An AI decision is a reversible suggestion, not law. If the user said it, record it with `directive`.")
+    print("          An AI decision is a reversible suggestion, not law.")
 
 
 def cmd_remove(args: argparse.Namespace) -> None:
@@ -2410,25 +2709,30 @@ def cmd_remove(args: argparse.Namespace) -> None:
         gate_error(f"[RA GATE] remove stopped part-way: {failure}. Items listed above were moved and recorded.", 1)
 
 
+DIRECTIVE_QUOTE_MAX = 300  # one or two sentences: the rule itself, not the message around it
+DIRECTIVE_CMD = ("ra_gate.py directive --quote \"<the one sentence that is the rule>\" "
+                 "--rule \"<from now on, what must or must not happen>\" --source \"<when/where>\"")
+
+
 def cmd_directive(args: argparse.Namespace) -> None:
-    """Record (or list) the user's own words, verbatim: the only rules that are the user's."""
+    """Record (or list) the user's lasting rules, in their own words. Not a log of what they said."""
     workspace = Path(args.workspace).resolve()
     load_state(workspace, auto_init=True)
     path = get_research_dir(workspace) / "DIRECTIVES.md"
     if args.list:
-        if args.quote or args.source:
-            gate_error("[RA GATE] ERROR: `directive --list` takes no --quote / --source.")
+        if args.quote or args.source or args.rule:
+            gate_error("[RA GATE] ERROR: `directive --list` takes no --quote / --rule / --source.")
         dirs = read_directives(workspace)
         print("=" * 78)
-        print(f"  USER DIRECTIVES - {len(dirs)} verbatim quote(s) in research/DIRECTIVES.md")
-        print("  Every other rule (DECISIONS.md, INVARIANTS.md, notes, docs) is an AI suggestion unless it is quoted here.")
+        print(f"  USER DIRECTIVES - {len(dirs)} lasting rule(s) in research/DIRECTIVES.md, in the user's own words")
+        print("  What the user says in chat counts without being here. A rule an AI wrote into notes or docs is a suggestion.")
         print("-" * 78)
         for d in dirs:
             print(f"  {d['id']}  ({d['source'] or 'no source'})")
             for ln in d["quote"].splitlines():
                 print(f"      > {ln}")
         if not dirs:
-            print("  (none yet: `ra_gate.py directive --quote \"<the user's exact words>\" --source \"<when/where>\"`)")
+            print(f"  (none yet. When the user sets one: `{DIRECTIVE_CMD}`)")
         print("=" * 78)
         return
     quote, source = (args.quote or "").strip(), (args.source or "").strip()
@@ -2436,6 +2740,21 @@ def cmd_directive(args: argparse.Namespace) -> None:
         gate_error("[RA GATE BLOCKED] directive: `--quote` must be the user's exact words (>= 3 chars), or use `--list`.")
     if len(source) < 3:
         gate_error("[RA GATE BLOCKED] directive: `--source` must say when/where the user said it (e.g. \"chat 2026-10-12\").")
+    problem = user_words_problem(quote, "--quote", min_len=3)
+    if problem:
+        gate_error(f"[RA GATE BLOCKED] directive: {problem}")
+    rule = " ".join((args.rule or "").split())
+    problem = user_words_problem(rule, "--rule", min_len=15)
+    if problem:
+        gate_error(
+            "[RA GATE BLOCKED] directive: only a lasting rule is recorded: a sentence from the user that tells every later\n"
+            "          session what must or must not happen. Put that in `--rule`, in one line.\n"
+            "          If you can't, there is nothing to record: a question, a reaction, a go-ahead or a task for now is\n"
+            f"          acted on, and an idea goes in the vision or the need map. ({problem})"
+        )
+    if len(quote) > DIRECTIVE_QUOTE_MAX:
+        gate_error(f"[RA GATE BLOCKED] directive: `--quote` is {len(quote)} characters (max {DIRECTIVE_QUOTE_MAX}). "
+                   "Quote only the sentence that is the rule, not the whole message.")
     if any(d["quote"] == quote for d in read_directives(workspace)):
         print("[RA GATE] That directive is already recorded in `research/DIRECTIVES.md` (no change).")
         return
@@ -2444,13 +2763,13 @@ def cmd_directive(args: argparse.Namespace) -> None:
     entry = (
         f"\n## U-{n:03d}\n"
         + "".join(f"> {ln}".rstrip() + "\n" for ln in quote.splitlines())
-        + f"- **Source**: {source}\n- **Recorded**: `{now_iso()}` / `{_agent(args)}`\n"
+        + f"- **Rule**: {rule}\n- **Source**: {source}\n- **Recorded**: `{now_iso()}` / `{_agent(args)}`\n"
     )
     with path.open("a", encoding="utf-8") as f:
         if not existing.strip():
             f.write(DIRECTIVES_HEADER + "\n")
         f.write(entry)
-    print(f"[RA GATE] Recorded U-{n:03d} in `research/DIRECTIVES.md` (the user's words, verbatim, from {source}).")
+    print(f"[RA GATE] Recorded U-{n:03d} in `research/DIRECTIVES.md` (a lasting rule, in the user's words, from {source}).")
 
 
 def refresh_opencode_rules(workspace: Path, agent: str = "") -> bool:
@@ -2495,11 +2814,11 @@ def cmd_allow_agent(args: argparse.Namespace) -> None:
         gate_error("[RA GATE BLOCKED] allow-agent: `--source` must say when/where the user said it.", 1)
     harness_wide = bool(canonical_harness(args.agent)) and not args.agent.partition(":")[2].strip()
     if harness_wide and quote_names_harness(quote, args.agent) and not quote_names_agent(quote, args.agent):
-        gate_error(
+        ask_user_error(
             f"[RA GATE BLOCKED] allow-agent: a grant for every {canonical_harness(args.agent)} model needs the user's "
             "words to say so; otherwise ask the user which model.", 1)
     if not quote_names_agent(quote, args.agent):
-        gate_error(
+        ask_user_error(
             "[RA GATE BLOCKED] allow-agent: the user has not named this agent in their words; ask the user, "
             "don't grant it yourself.\n"
             f"  A grant quotes the user naming both the harness and the model of `{args.agent}`. Never pick a model "
@@ -2659,11 +2978,14 @@ def cmd_review(args: argparse.Namespace) -> None:
         gate_error(f"[RA GATE] REFUSED: review file not found: {rel}")
     text = read_md(fpath)
     reviews = lab_reviews(workspace)
-    pending = pending_reviews_detail(workspace)
+    # The one filter: an OPEN round's finished workers are never reviewed or cleared here; register does that.
+    pending, held = reviews_owed(workspace)
     workers = [w for w, _ in pending]
+    round_note = f" {round_workers_line(workspace, held)}" if held else ""
     scores = sb_all_scores(state, hyp) if hyp else []
     if not pending and not scores:
-        gate_error("[RA GATE] REFUSED: nothing to review - no worker report is waiting and the board has no scores yet.")
+        gate_error("[RA GATE] REFUSED: nothing to review - no worker report is waiting and the board has no scores yet."
+                   + round_note)
 
     problems: List[str] = []
     digest = hash_file(fpath)
@@ -2698,7 +3020,8 @@ def cmd_review(args: argparse.Namespace) -> None:
     else:
         quoted = next((w for w in workers if re.search(rf"(?<![\w-]){re.escape(w)}(?![\w-])", text, re.IGNORECASE)), None)
         if not quoted:
-            problems.append(f"the board has no scores yet, so the review must name the worker it reviews ({', '.join(workers)}).")
+            problems.append(f"the board has no scores yet, so the review must name the worker it reviews ({', '.join(workers)})."
+                            + round_note)
     if not decisions:
         problems.append("it has no `DECISION: <family>: KEEP|SWITCH|DROP|RESTART` line.")
     by_fam: Dict[str, set] = {}
@@ -2830,6 +3153,8 @@ def cmd_review(args: argparse.Namespace) -> None:
     print(f"  NEXT     : {nxt}")
     if workers:
         print(f"  Cleared pending review(s): {', '.join(workers)}. The next fork is open.")
+    if held:
+        print(f"  Not cleared:{round_note}")
     if restart:
         for line in sb_lock_instructions(state, hyp):
             print(f"  {line}")
@@ -2862,9 +3187,9 @@ def cmd_resume(args: argparse.Namespace) -> None:
     _print_board(workspace, "full")
     hyp = state.get("active_hypothesis")
     print("RESUME PROTOCOL - you are the lab manager picking this run back up:")
-    print("  1. Reconcile rules. Rules found in project docs are AI suggestions unless research/DIRECTIVES.md quotes the")
-    print("     user saying them. Check each one; record the real ones verbatim:")
-    print("       ra_gate.py directive --quote \"<the user's exact words>\" --source \"<when/where>\"")
+    print("  1. Check rules. A rule found in project docs is an AI suggestion unless the user said it, in")
+    print("     research/DIRECTIVES.md or in chat. Don't copy docs or old chats into that file; it holds lasting rules only:")
+    print(f"       {DIRECTIVE_CMD}")
     docs = _rule_docs(workspace)
     print(f"     Docs here with rules in them: {', '.join(docs) if docs else 'none found'}")
     print("  2. Pull the in-flight hypothesis through today's gates: Option Sweep (>= 3 families, REPORT.md Section 3),")
@@ -2880,12 +3205,26 @@ def cmd_resume(args: argparse.Namespace) -> None:
         ]
         if no_ceiling:
             gaps.append("no paper ceiling for " + ", ".join(no_ceiling))
+        if workspace_kind(workspace, state) == "lab" and hyp not in (state.get("idea_source") or {}):
+            gaps.append("no idea round (ra_ideas.py open ...)")
+        if workspace_kind(workspace, state) == "lab":
+            if need_map_problems(workspace):
+                gaps.append("no need map (INVENTORY.md section 0)")
+            if hyp not in (state.get("serves") or {}):
+                gaps.append("open hypothesis serves no recorded need")
         print(f"     `{hyp}`: {'; '.join(gaps) if gaps else 'gates in place'}")
     else:
-        print("     No hypothesis is open.")
+        print("     No hypothesis is open."
+              + (" no need map (INVENTORY.md section 0): the next hypothesis is refused until it is valid."
+                 if workspace_kind(workspace, state) == "lab" and need_map_problems(workspace) else ""))
     print("  3. Do the NEXT DECISION now and report afterwards - don't ask what to do.")
     _session_start(workspace, state)
     check_sub_agent_models(workspace)
+
+
+def cmd_tell(args: argparse.Namespace) -> None:
+    """The project's state in plain words for the user. Only reads; never refuses."""
+    sys.stdout.write(tell_text(Path(args.workspace).resolve(), args.technical))
 
 
 def cmd_manager_edit(args: argparse.Namespace) -> None:
@@ -2893,7 +3232,7 @@ def cmd_manager_edit(args: argparse.Namespace) -> None:
     workspace = Path(args.workspace).resolve()
     state = load_state(workspace)
     reason = (args.reason or "").strip()
-    problem = reason_problem(reason, "--reason", min_len=10)
+    problem = user_words_problem(reason, "--reason")
     if problem:
         gate_error(f"[RA GATE BLOCKED] manager-edit needs the user's exact words asking you to edit it yourself. {problem}")
     rel = workspace_rel(workspace, (workspace / args.file).resolve())
@@ -2973,7 +3312,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="The user's exact words: needed after 5 consecutive FALSIFIED, to park an open hypothesis, "
         "or to build a part while the brick is NOT BUILT",
     )
+    p_nh.add_argument("--serves", default="", metavar="N-01[,N-04]",
+                      help="Lab: the need(s) of the need map (INVENTORY.md section 0) this hypothesis serves")
+    p_nh.add_argument("--because", default="",
+                      help="Lab: off the core, why the core cannot move without this (>= 20 chars)")
     p_nh.add_argument("--brick", action="store_true", help="This hypothesis is the brick (crudest end-to-end version)")
+    source = p_nh.add_mutually_exclusive_group()  # on a lab one of the two is required
+    source.add_argument("--ideas", default=None, metavar="R00n",
+                        help="Start from this REGISTERED idea round's unused survivors (pre-fills the Option Sweep)")
+    source.add_argument("--user-idea", default=None,
+                        help="The user's own words for this idea, verbatim (>= 10 chars); no round needed")
     p_nh.set_defaults(func=cmd_new_hypothesis)
 
     p_adv = sub.add_parser("advance", help="Validate current stage artifacts and advance to the next stage")
@@ -3038,7 +3386,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sr.add_argument(
         "--if-never-works",
         default="",
-        help="Ground-truth fallback/pivot plan so the main project never waits on a brittle heuristic",
+        help="Ground-truth fallback/pivot plan so the main project never waits on a brittle heuristic "
+        "(round-backed hypothesis: defaults to `next survivor: <family>`)",
     )
     p_sr.add_argument(
         "--record-failure",
@@ -3076,7 +3425,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cr.add_argument("--workspace", default=".", help="Workspace root directory")
     p_cr.add_argument("--file", required=True, help="research/hypotheses/<hyp>/COLD_REVIEW_<n>.md (>= 400 chars, quotes a score)")
     p_cr.add_argument("--reviewer", required=True, help="Agent id of the fresh reviewer that wrote the file")
-    p_cr.add_argument("--next-approach", default=None, help="SWITCH only: the Option Sweep family to race next")
+    p_cr.add_argument("--next-approach", default=None,
+                      help="SWITCH only: the Option Sweep family to race next (round-backed: the next unused survivor)")
     p_cr.add_argument("--agent", default="PRIMARY_AGENT", help="Agent or session ID running the command")
     p_cr.set_defaults(func=cmd_cold_review)
 
@@ -3127,9 +3477,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_re.add_argument("--agent", default="PRIMARY_AGENT", help="Agent or session ID")
     p_re.set_defaults(func=cmd_re_evaluate)
 
-    p_dir = sub.add_parser("directive", help="Record the user's own words verbatim in research/DIRECTIVES.md, or --list them")
+    p_dir = sub.add_parser("directive", help="Record a lasting rule the user set (research/DIRECTIVES.md), or --list them")
     p_dir.add_argument("--workspace", default=".", help="Workspace root directory")
-    p_dir.add_argument("--quote", default=None, help="The user's exact words (verbatim, never paraphrased)")
+    p_dir.add_argument("--quote", default=None, help="The one sentence that is the rule, in the user's exact words")
+    p_dir.add_argument("--rule", default=None, help="What every later session must or must not do because of it, in one line")
     p_dir.add_argument("--source", default=None, help="When/where the user said it (e.g. \"chat 2026-10-12\")")
     p_dir.add_argument("--list", action="store_true", help="Print every recorded directive")
     p_dir.add_argument("--agent", default="PRIMARY_AGENT", help="Agent or session ID")
@@ -3182,6 +3533,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--workspace", default=".", help="Workspace root directory")
     p_res.set_defaults(func=cmd_resume)
 
+    p_tell = sub.add_parser(
+        "tell", help="Print the project's state in plain words for the user (--technical adds ids, scores, paths)")
+    p_tell.add_argument("--workspace", default=".", help="Workspace root directory")
+    p_tell.add_argument("--technical", action="store_true", help="Add ids, states, scores and paths in brackets")
+    p_tell.set_defaults(func=cmd_tell)
+
     p_me = sub.add_parser("manager-edit", help="One-time allowance for the manager to edit a file itself (user's words)")
     p_me.add_argument("--workspace", default=".", help="Workspace root directory")
     p_me.add_argument("--file", required=True, help="File the user asked you to edit directly")
@@ -3194,13 +3551,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     # Stage instructions must reach the agent even on cp932/cp1252 consoles.
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
+    utf8_console()
     parser = build_parser()
     args = parser.parse_args()
     args.func(args)
-    if args.cmd not in ("board", "resume"):
+    if args.cmd not in ("board", "resume", "tell"):
         footer = render_board(Path(args.workspace).resolve(), "summary")
         if footer:
             print(footer)

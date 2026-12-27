@@ -1,5 +1,7 @@
 # Hypothesis Lab Report: {{HYPOTHESIS_ID}} ({{SLUG}})
 
+- **Plain summary**: <One or two sentences a person outside the project can follow: what this tries, and once concluded, what happened>
+
 ## 1. Provenance & Lineage
 - **Hypothesis ID**: `{{HYPOTHESIS_ID}}`
 - **Slug / Title**: `{{SLUG}}`

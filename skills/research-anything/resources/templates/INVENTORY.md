@@ -2,6 +2,13 @@
 
 > **Managed by RA.** Filled in Stage 0, before any hypothesis. Nothing gets built from scratch if it is already on this list.
 
+## 0. What the Idea Needs (the need map)
+> Everything the idea needs to exist, in the user's own terms. Built from what the user already said. CORE = what everything else exists for.
+
+| ID | Need | Kind | Core | State | Where it is, or what is missing | From |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| N-01 | <the need, in plain words> | <PART / FUNCTION / DATA / METHOD> | <CORE / for N-xx / -> | <HAVE / PARTLY / MISSING> | <path or item from section 1; or what is not there> | <U-012, or a quoted line of the vision> |
+
 ## 1. What We Already Have (Take Stock)
 > Every asset, dataset, recording, dump, table, script, model and tool the user provided or the repo holds. Open images and sample files — don't list by filename alone.
 
@@ -21,4 +28,5 @@
 
 - **End-to-end path**: <input -> part -> part -> ... -> output the user cares about>
 - **Brick status**: <NOT BUILT / RUNS (date, command, result)>
+- **Runs through the core**: <YES: N-01, ... / NO: why not yet>
 - **Weakest link right now**: <the one part that limits the brick most, with the number that proves it>

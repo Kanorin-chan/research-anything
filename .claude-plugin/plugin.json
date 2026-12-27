@@ -32,6 +32,9 @@
     "./skills/ra-visual-audit",
     "./skills/ra-anti-cheese",
     "./skills/ra-grilling",
-    "./skills/ra-domain-modeling"
+    "./skills/ra-domain-modeling",
+    "./skills/ra-evolve",
+    "./skills/ra-brainstorm",
+    "./skills/ra-critical-thinking"
   ]
 }

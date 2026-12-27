@@ -29,6 +29,8 @@ import hashlib
 import json
 import os
 import re
+import sys
+import textwrap
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -1038,7 +1040,8 @@ class _StateLock:
 
 def _atomic_write(path: Path, text: str) -> None:
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:  # LF even on Windows
+        fh.write(text)
     for _ in range(40):
         try:
             os.replace(tmp, path)
@@ -1046,7 +1049,8 @@ def _atomic_write(path: Path, text: str) -> None:
         except PermissionError:
             time.sleep(0.01)  # Windows refuses to replace a file another process is reading
     try:
-        path.write_text(text, encoding="utf-8")
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
     finally:
         try:
             tmp.unlink()
@@ -1165,10 +1169,22 @@ def worker_report_rel(worker: str) -> str:
     return f"research/context_snapshots/reports/REPORT_{slug}.md"
 
 
-def handover_problems(text: str) -> List[str]:
-    """Problems with a report's `## Handover answers` section; [] when every worker-handover question is answered."""
+def snapshot_registry(workspace: Path) -> Dict[str, Any]:
+    """research/context_snapshots/SNAPSHOT_REGISTRY.json (ra_context_harness.py), or {} when missing or unreadable."""
+    reg_path = _rdir(workspace) / "context_snapshots" / "SNAPSHOT_REGISTRY.json"
+    if not reg_path.exists():
+        return {}
+    try:
+        return json.loads(reg_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {}
+
+
+def handover_problems(text: str, moment: str = "worker-handover") -> List[str]:
+    """Problems with a report's `## Handover answers` section; [] when every question of `moment` is answered
+    (`worker-handover` for a worker's report, `idea-handover` for an idea mutator's IDEAS file)."""
     body = answers_section(text or "", "Handover answers")
-    return check_answers(body, "worker-handover") if body.strip() else ["the report has no `## Handover answers` section"]
+    return check_answers(body, moment) if body.strip() else ["the report has no `## Handover answers` section"]
 
 
 def handover_settled(entry: Dict[str, Any]) -> bool:
@@ -1201,6 +1217,118 @@ def lab_reviews(workspace: Path) -> List[Dict[str, Any]]:
         return list(_lab_of(state)["reviews"]) if state else []
     except Exception:
         return []
+
+
+def ideas_root(workspace: Path) -> Path:
+    return Path(workspace) / "research" / "ideas"
+
+
+def list_rounds(workspace: Path) -> List[Dict[str, Any]]:
+    """Every readable ROUND.json under research/ideas, sorted by id; [] when none. Never raises."""
+    found: List[Dict[str, Any]] = []
+    try:
+        for f in ideas_root(workspace).glob("*/ROUND.json"):
+            try:
+                meta = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(meta, dict):
+                found.append(meta)
+    except OSError:
+        return []
+    return sorted(found, key=lambda m: str(m.get("id", "")))
+
+
+def load_round(workspace: Path, rid: str) -> Tuple[Path, Dict[str, Any]]:
+    """(round dir, record) of round `rid` (e.g. R001); KeyError when there is none."""
+    root = ideas_root(workspace)
+    for rdir in sorted(root.glob(f"{rid}_*")) if root.is_dir() else []:
+        try:
+            meta = json.loads((rdir / "ROUND.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(meta, dict) and meta.get("id") == rid:
+            return rdir, meta
+    raise KeyError(f"no idea round {rid}")
+
+
+def save_round(rdir: Path, meta: Dict[str, Any]) -> None:
+    _atomic_write(Path(rdir) / "ROUND.json", json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+
+
+def open_round_workers(workspace: Path) -> List[str]:
+    """Every mutator and critic name (both passes) of OPEN rounds. Never raises."""
+    names: List[str] = []
+    try:
+        for meta in list_rounds(workspace):
+            if meta.get("status") != "OPEN":
+                continue
+            for key in ("mutators", "critic", "mutators_p2", "critic_p2"):
+                val = meta.get(key) or []
+                for name in [val] if isinstance(val, str) else val:
+                    if name and name not in names:
+                        names.append(str(name))
+    except Exception:
+        return []
+    return names
+
+
+def reviews_owed(workspace: Path) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[str]]:
+    """(pending reviews the manager owes, oldest first; finished workers of an OPEN idea round). The second kind
+    owes no review meeting: `ra_ideas.py register` reviews them, and their entries are its evidence. Never raises."""
+    in_round = open_round_workers(workspace)
+    pending = pending_reviews_detail(workspace)
+    return [(w, e) for w, e in pending if w not in in_round], [w for w, _ in pending if w in in_round]
+
+
+def round_workers_line(workspace: Path, held: List[str]) -> str:
+    """The one note for finished workers of an OPEN idea round."""
+    rid = next((str(m.get("id")) for m in list_rounds(workspace) if m.get("status") == "OPEN"), "<round>")
+    return (f"Idea round {rid} is open: {', '.join(held)} finished as round worker(s); no review meeting is owed. "
+            f"ra_ideas.py register --workspace . --round {rid} checks their files.")
+
+
+def round_passes(meta: Dict[str, Any]) -> List[int]:
+    """The passes a round has opened: [1], or [1, 2] after `ra_ideas.py open --again`."""
+    try:
+        return [1, 2] if int(meta.get("pass") or 1) >= 2 else [1]
+    except (TypeError, ValueError):
+        return [1]
+
+
+def round_pass_workers(meta: Dict[str, Any], pass_no: int) -> Tuple[List[str], str]:
+    """(mutators, critic) named for one pass of a round."""
+    sfx = "" if pass_no == 1 else "_p2"
+    return [str(m) for m in meta.get(f"mutators{sfx}") or []], str(meta.get(f"critic{sfx}") or "")
+
+
+def round_worker_files(meta: Dict[str, Any], name: str) -> Optional[Dict[str, Any]]:
+    """Worker `name` of the round's current pass: {"pass", "role", "brief", "out"}, file names in the round folder
+    as ra_ideas.py writes them; None when that pass does not name it."""
+    p = round_passes(meta)[-1]
+    sfx = "" if p == 1 else "_p2"
+    mutators, critic = round_pass_workers(meta, p)
+    if name in mutators:
+        return {"pass": p, "role": "mutator", "brief": f"MUTATOR_BRIEF_{name}{sfx}.md", "out": f"IDEAS_{name}{sfx}.md"}
+    if critic and name == critic:
+        return {"pass": p, "role": "critic", "brief": f"CRITIC_BRIEF{sfx}.md", "out": f"CRITIQUE{sfx}.md"}
+    return None
+
+
+def survivor_used(state: Dict[str, Any], family: str) -> bool:
+    """True when any hypothesis raced this approach (a round on the board) or retired it."""
+    key = approach_key(family)
+    for hyp in (state.get("scoreboard") or {}):
+        ap = (sb_get(state, hyp, create=False)["approaches"] or {}).get(key)
+        if ap and (ap.get("rounds") or ap.get("status") in RETIRED_STATUSES):
+            return True
+    return False
+
+
+def unused_survivors(state: Dict[str, Any], meta: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """meta["survivors"] in rank order, minus the ones already raced or retired."""
+    ranked = sorted(meta.get("survivors") or [], key=lambda s: s.get("rank") or 0)
+    return [s for s in ranked if not survivor_used(state, str(s.get("family", "")))]
 
 
 def _path_key(workspace: Path, raw: str) -> Tuple[str, str]:
@@ -1312,7 +1440,7 @@ def record_main_tool_call(workspace: Path) -> int:
 # The lab board: the live picture pushed back at the lead agent (the lab manager)
 # ---------------------------------------------------------------------------
 
-DIRECTIVES_HEADER = "# Directives — the user's own words, verbatim. Everything else is an AI suggestion."
+DIRECTIVES_HEADER = "# Directives — the user's lasting rules, in their own words. Not a log of what they said."
 REVIEW_QUESTIONS = (
     "Are we closer to the target? (best vs target, per approach)",
     "Does each approach's trend reach the target within its round budget?",
@@ -1381,6 +1509,34 @@ def decisions_count(workspace: Path) -> int:
     return len(re.findall(r"^## D-\d+", _read_text(_rdir(workspace) / "DECISIONS.md"), re.MULTILINE))
 
 
+DECISIONS_HEADER = "# Decisions - made and recorded by the agent instead of asking the user\n"
+
+
+def append_decision(workspace: Path, what: str, why: str, alternatives: List[str], agent: Any,
+                    hypothesis: str = "GENERAL", approval: str = "") -> int:
+    """Append one `## D-<n>` entry to research/DECISIONS.md; its number, or 0 when the same entry is already there.
+    `agent`: the identity, or a callable that resolves it only when an entry is written."""
+    rdir = _rdir(workspace)
+    path = rdir / "DECISIONS.md"
+    existing = path.read_text(encoding="utf-8-sig") if path.exists() else DECISIONS_HEADER
+    body = f"- **What**: {what}\n- **Why**: {why}\n" + (
+        f"- **Alternatives**: {'; '.join(alternatives)}\n" if alternatives else "")
+    if approval:
+        body += f"- **User approved**: \"{approval}\"\n"
+    if body in existing:
+        return 0
+    ts = _sb_now()
+    n = existing.count("\n## D-") + 1
+    who = agent() if callable(agent) else agent
+    entry = f"\n## D-{n:03d} - {ts[:10]} ({hypothesis})\n- **When / Agent**: `{ts}` / `{who}`\n" + body
+    rdir.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as f:  # LF even on Windows
+        if path.stat().st_size == 0:
+            f.write(existing)
+        f.write(entry)
+    return n
+
+
 def brick_status(workspace: Path) -> str:
     """The `Brick status` value from research/INVENTORY.md section 3 ("" when missing or still a placeholder)."""
     m = re.search(
@@ -1390,6 +1546,271 @@ def brick_status(workspace: Path) -> str:
         return ""
     val = m.group(1).strip()
     return "" if val.startswith("<") or _PLACEHOLDER_RE.search(val) else _clip(val, 140)
+
+
+NEED_KINDS = ("PART", "FUNCTION", "DATA", "METHOD")
+NEED_STATES = ("HAVE", "PARTLY", "MISSING")
+_NEED_ID_RE = re.compile(r"^N-\d+$")
+_NEED_FOR_RE = re.compile(r"^for\s+(N-\d+)$", re.IGNORECASE)
+_QUOTED_RE = re.compile(r"[\"\u201c]([^\"\u201d]+)[\"\u201d]")
+
+
+def _split_table_row(line: str) -> List[str]:
+    """Cells of one Markdown table row; `\\|` and a pipe inside backticks stay in their cell."""
+    cells: List[str] = []
+    cur: List[str] = []
+    in_code = False
+    i = 0
+    body = line.strip()
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\" and i + 1 < len(body) and body[i + 1] == "|":
+            cur.append("|")
+            i += 2
+            continue
+        if ch == "`":
+            in_code = not in_code
+        if ch == "|" and not in_code:
+            cells.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    cells.append("".join(cur))
+    if body.startswith("|"):
+        cells = cells[1:]
+    if body.endswith("|") and not body.endswith("\\|") and cells:
+        cells = cells[:-1]
+    return cells
+
+
+def _clean_cell(cell: str) -> str:
+    return cell.strip().replace("**", "").replace("`", "").strip()
+
+
+def _need_table(workspace: Path) -> Tuple[bool, List[Dict[str, Any]]]:
+    """(a section-0 need table exists, its rows). Placeholder rows are skipped."""
+    lines = _read_text(_rdir(workspace) / "INVENTORY.md").splitlines()
+    start = next((i + 1 for i, ln in enumerate(lines)
+                  if re.match(r"^##\s+0\.", ln) and "need" in ln.lower()), None)
+    if start is None:
+        return False, []
+    has_table = False
+    rows: List[Dict[str, Any]] = []
+    header_seen = False
+    for n, ln in enumerate(lines[start:], start + 1):
+        if ln.startswith("## "):
+            break
+        if not ln.strip().startswith("|"):
+            if has_table:
+                break  # the first table ended
+            continue
+        has_table = True
+        cells = [_clean_cell(c) for c in _split_table_row(ln)]
+        if not header_seen:
+            header_seen = True
+            continue
+        if all(re.fullmatch(r":?-+:?", c) or not c for c in cells):
+            continue
+        cells += [""] * (7 - len(cells))
+        if cells[1].startswith("<"):  # the template's untouched row: its Need is still a placeholder
+            continue
+        core_cell = cells[3]
+        mf = _NEED_FOR_RE.match(core_cell)
+        rows.append({
+            "id": cells[0], "need": cells[1], "kind": cells[2].upper(), "core": core_cell.upper() == "CORE",
+            "core_for": mf.group(1).upper() if mf else "", "core_cell": core_cell, "state": cells[4].upper(),
+            "where": cells[5], "source": cells[6], "line": n,
+        })
+    return has_table, rows
+
+
+def read_need_map(workspace: Path) -> List[Dict[str, Any]]:
+    """Rows of research/INVENTORY.md section 0 (the need map); [] when there is no table."""
+    return _need_table(workspace)[1]
+
+
+def core_needs(workspace: Path) -> List[Dict[str, Any]]:
+    return [r for r in read_need_map(workspace) if r["core"]]
+
+
+def need_map_problems(workspace: Path) -> List[str]:
+    """Plain sentences for everything wrong with the need map; [] when it is valid."""
+    has_table, rows = _need_table(workspace)
+    if not has_table:
+        return ["research/INVENTORY.md has no need-map table: add section 0 (`## 0. What the Idea Needs`) "
+                "with one row per need."]
+    if not rows:
+        return ["The need map in section 0 has no rows: add one row for every need of the idea."]
+    out: List[str] = []
+    ids: Dict[str, int] = {}
+    for r in rows:
+        if _NEED_ID_RE.match(r["id"]):
+            ids[r["id"]] = ids.get(r["id"], 0) + 1
+    core_ids = {r["id"] for r in rows if r["core"]}
+    vision = " ".join(_read_text(_rdir(workspace) / "VISION_AND_MISSION.md").split()).casefold()
+    directive_ids = {d["id"] for d in read_directives(workspace)}
+    seen: set = set()
+    for r in rows:
+        who = r["id"] if _NEED_ID_RE.match(r["id"]) else f"The row on line {r['line']}"
+        if not _NEED_ID_RE.match(r["id"]):
+            out.append(f"{who} has the id {r['id']!r}; an id looks like N-01.")
+        elif ids[r["id"]] > 1 and r["id"] not in seen:
+            out.append(f"{who} appears {ids[r['id']]} times; each id must be unique.")
+        seen.add(r["id"])
+        for col, key in (("ID", "id"), ("Kind", "kind"), ("Core", "core_cell"), ("State", "state"),
+                         ("Where", "where"), ("From", "source")):
+            if r[key].startswith("<") and r[key].endswith(">"):
+                out.append(f"{who}: the {col} cell is still a template placeholder.")
+        if r["kind"] not in NEED_KINDS:
+            out.append(f"{who} has the kind {r['kind']!r}; use one of {', '.join(NEED_KINDS)}.")
+        if r["state"] not in NEED_STATES:
+            out.append(f"{who} has the state {r['state']!r}; use one of {', '.join(NEED_STATES)}.")
+        if r["core_for"]:
+            if r["core_for"] not in core_ids:
+                out.append(f"{who} says `for {r['core_for']}`, but {r['core_for']} is not a CORE row.")
+        elif not r["core"] and r["core_cell"] != "-":
+            out.append(f"{who} has the Core cell {r['core_cell']!r}; use CORE, `for N-xx` or `-`.")
+        if not r["where"]:
+            out.append(f"{who} has an empty Where cell: say where it is, or what is missing.")
+        if r["core"]:
+            src = r["source"]
+            u_ok = any(u in directive_ids for u in re.findall(r"U-\d+", src))
+            q_ok = any(len(q.strip()) >= 8 and " ".join(q.split()).casefold() in vision
+                       for q in _QUOTED_RE.findall(src))
+            if not (u_ok or q_ok):
+                out.append(f"{who} is CORE but its From cell {src!r} holds neither a U- id that exists in "
+                           "research/DIRECTIVES.md nor a quoted phrase (8+ characters) found in the vision "
+                           "(research/VISION_AND_MISSION.md): a core need needs the user's own words.")
+    if not core_ids:
+        out.append("The need map has no CORE row: mark the need that everything else exists for as CORE.")
+    return out
+
+
+def brick_through_core(workspace: Path) -> str:
+    """`YES` / `NO` from the `Runs through the core` line of INVENTORY.md section 3; "" when missing or a placeholder."""
+    m = re.search(r"\*\*Runs through the core\*\*\s*:\s*(.+)$", _read_text(_rdir(workspace) / "INVENTORY.md"),
+                  re.MULTILINE | re.IGNORECASE)
+    if not m:
+        return ""
+    val = m.group(1).strip()
+    if val.startswith("<") or _PLACEHOLDER_RE.search(val):
+        return ""
+    head = re.match(r"(YES|NO)\b", val.upper())
+    return head.group(1) if head else ""
+
+
+INVENTORY_PLACEHOLDERS = ("<Asset / data / code / tool>", "| <part> |", "<input -> part -> part")
+
+
+def inventory_filled(rdir: Path) -> bool:
+    """INVENTORY.md exists and none of its template placeholders is left."""
+    inv_path = Path(rdir) / "INVENTORY.md"
+    if not inv_path.exists():
+        return False
+    txt = inv_path.read_text(encoding="utf-8-sig")
+    return not any(p in txt for p in INVENTORY_PLACEHOLDERS)
+
+
+def is_inventory_populated(rdir: Path, kind: str) -> bool:
+    """Filled in; on a lab (`kind == "lab"`) it also needs a valid need map (section 0)."""
+    if not inventory_filled(rdir):
+        return False
+    return kind != "lab" or not need_map_problems(Path(rdir).parent)
+
+
+def workspace_kind(workspace: Path, state: Dict[str, Any]) -> str:
+    """"lab" (full RA: a hypothesis needs an idea round or the user's words) or "fix" (map/debug auto-init).
+    Unmarked (older) states: a lab once research/INVENTORY.md is filled in; only full RA fills it."""
+    kind = state.get("workspace_kind")
+    if kind in ("lab", "fix"):
+        return kind
+    return "lab" if inventory_filled(_rdir(workspace)) else "fix"
+
+
+OFF_CORE_LIMIT = 2  # the third off-core hypothesis in a row is refused
+WALL_TRIED = "<what you tried and where it stopped>"
+
+
+def wall_round_command(need_id: str) -> str:
+    return (f"ra_ideas.py open --need {need_id} --wall --tried \"{WALL_TRIED}\" "
+            "--slug ... --mutators ... --critic ...")
+
+
+def _served(state: Dict[str, Any]) -> Dict[str, Any]:
+    serves = state.get("serves")
+    return serves if isinstance(serves, dict) else {}
+
+
+def core_status(workspace: Path, state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """One dict per core need: `id`, `need`, `state` (HAVE/PARTLY/MISSING), `last_hyp` ("" = never worked) and `ago`
+    (hypotheses opened since the last one that served it; the order is state["serves"], oldest first)."""
+    order = list(_served(state).items())
+    out: List[Dict[str, Any]] = []
+    for r in core_needs(workspace):
+        last = max((i for i, (_, rec) in enumerate(order)
+                    if r["id"] in ((rec or {}).get("needs") or [])), default=None)
+        out.append({"id": r["id"], "need": r["need"], "state": r["state"],
+                    "last_hyp": order[last][0] if last is not None else "",
+                    "ago": len(order) - 1 - last if last is not None else 0})
+    return out
+
+
+def proven_hypotheses(workspace: Path, state: Dict[str, Any]) -> List[str]:
+    """Hypotheses that reached PROVEN: graduated, waiting in Stage 7, or whose REPORT.md says PROVEN."""
+    found = [str(g.get("hypothesis")) for g in state.get("graduations") or [] if isinstance(g, dict)]
+    if state.get("active_hypothesis") and state.get("current_stage") == "STAGE_7_GRADUATION_REVIEW":
+        found.append(str(state["active_hypothesis"]))
+    for hid in _served(state):
+        vm = _VERDICT_RE.search(_read_text(_rdir(workspace) / "hypotheses" / hid / "REPORT.md"))
+        if vm and vm.group(1) == "PROVEN":
+            found.append(hid)
+    return sorted(set(found))
+
+
+def _compass_lines(workspace: Path, ctx: Dict[str, Any], summary: bool) -> List[str]:
+    """The board's compass: CORE lines, OFF CORE and, in the full board, MAP MISMATCH and BRICK. [] without a valid
+    need map or off a lab. Never raises."""
+    try:
+        if ctx["kind"] != "lab" or need_map_problems(workspace):
+            return []
+        state = ctx["state"]
+        lines = []
+        for c in core_status(workspace, state):
+            last = (f"{c['last_hyp']}, {c['ago']} hypothes{'is' if c['ago'] == 1 else 'es'} ago"
+                    if c["last_hyp"] else "never")
+            lines.append(f"{'CORE ' + c['id']:<13}: {_clip(c['need'], 70)} | {c['state']} | last worked: {last}")
+        n = int(state.get("off_core_streak") or 0)
+        if n >= 1:
+            lines.append(f"{'OFF CORE x' + str(n):<13}: the last {str(n) + ' hypotheses' if n > 1 else 'hypothesis'} "
+                         "did not serve the core")
+        if summary:
+            return lines
+        proven = set(proven_hypotheses(workspace, state))
+        for r in read_need_map(workspace):
+            if r["state"] != "MISSING":
+                continue
+            who = next((h for h, rec in _served(state).items()
+                        if h in proven and r["id"] in ((rec or {}).get("needs") or [])), "")
+            if who:
+                lines.append(f"{'MAP MISMATCH':<14}: {r['id']} is MISSING but {who}, which served it, is PROVEN")
+        if brick_through_core(workspace) == "NO":
+            lines.append(f"{'BRICK':<14}: does not run through the core yet")
+        return lines
+    except Exception:
+        return []
+
+
+# Every placeholder a hint prints where the user's own words go (ra_gate.user_words_problem refuses them).
+USER_WORDS_HINTS = ("<the user's exact words>", "<what they said>", "<what the user said>", "<their words>",
+                    "<their exact words>", "<user quote>", "<the one sentence that is the rule>")
+USER_WORDS = USER_WORDS_HINTS[0]
+
+
+def new_hypothesis_cmd(kind: str, hyp: str = "<H>", slug: str = "<slug>") -> str:
+    """The `new-hypothesis` command a hint prints; on a lab it carries a source, or it would be refused."""
+    cmd = f"ra_gate.py new-hypothesis --id {hyp} --slug {slug}"
+    return cmd + (f" --ideas <R00n> (or --user-idea \"{USER_WORDS}\") --serves <N-xx>" if kind == "lab" else "")
 
 
 def read_lessons(workspace: Path, n: int = 3) -> List[str]:
@@ -1499,6 +1920,7 @@ def _board_ctx(workspace: Path) -> Optional[Dict[str, Any]]:
     lab = _lab_of(state)
     active, retired = _approach_rows(state, hyp, sr) if hyp else ([], [])
     brick = brick_status(workspace)
+    owed, held = reviews_owed(workspace)
     return {
         "state": state,
         "hyp": hyp,
@@ -1507,10 +1929,12 @@ def _board_ctx(workspace: Path) -> Optional[Dict[str, Any]]:
         "lock": (sb_get(state, hyp, create=False).get("lock") if hyp else None) or None,
         "active": active,
         "retired": retired,
-        "pending": _pending_sorted(lab),
+        "pending": owed,
+        "round_held": held,
         "reviews": lab["reviews"],
         "brick": brick,
         "brick_not_built": "NOT BUILT" in brick.upper(),
+        "kind": workspace_kind(workspace, state),
     }
 
 
@@ -1529,7 +1953,7 @@ def _next_decision(ctx: Dict[str, Any]) -> str:
         return "build the brick: research/INVENTORY.md section 3 says NOT BUILT - crudest end-to-end version first"
     hyp, sr = ctx["hyp"], ctx["sr"]
     if not hyp:
-        return "open the next hypothesis (ra_gate.py new-hypothesis --id <H> --slug <slug>)"
+        return f"open the next hypothesis ({new_hypothesis_cmd(ctx['kind'])})"
     if not sr or not rule_has_numbers(sr):
         return f"register the numeric stop rule for {hyp} (ra_gate.py stop-rule ... --metric --target --min-gain)"
     active = ctx["active"]
@@ -1566,10 +1990,48 @@ def _approach_line(r: Dict[str, Any], cap: int) -> str:
     )
 
 
+_BOARD_MAX_ROUNDS = 5
+
+
+def _round_lines(workspace: Path, ctx: Dict[str, Any]) -> List[str]:
+    """Board lines for idea rounds that are OPEN or still have unused survivors (newest first, capped),
+    plus a note when the open hypothesis on a lab came from the user's words instead."""
+    state, lines = ctx["state"], []
+    live = [(m, len(unused_survivors(state, m))) for m in reversed(list_rounds(workspace))]
+    live = [(m, left) for m, left in live if m.get("status") == "OPEN" or left]
+    for meta, left in live[:_BOARD_MAX_ROUNDS]:
+        used = len(meta.get("survivors") or []) - left
+        line = f"IDEAS {meta.get('id')} : \"{_clip(meta.get('question', ''), 60)}\" | {used} used, {left} left"
+        if meta.get("shortfall"):
+            line += f" | SHORT by {meta['shortfall']}"
+        if meta.get("status") == "OPEN":
+            line += f" | OPEN since {str(meta.get('opened_at', ''))[:10]}"
+        lines.append(line)
+    if len(live) > _BOARD_MAX_ROUNDS:
+        lines.append(f"  ... and {len(live) - _BOARD_MAX_ROUNDS} more (ra_ideas.py show)")
+    words = ((state.get("idea_source") or {}).get(ctx["hyp"] or "") or {}).get("user_idea")
+    if words and ctx["kind"] == "lab":
+        lines.append(f"IDEAS      : {ctx['hyp']} came from the user's words; no idea round ran (\"{_clip(words, 80)}\")")
+    return lines
+
+
+def _ideas_summary(workspace: Path, ctx: Dict[str, Any]) -> str:
+    """The summary's idea line: OPEN rounds, and an open hypothesis on a lab that no round or user idea backs."""
+    held = f", {', '.join(ctx['round_held'])} finished (no review meeting)" if ctx.get("round_held") else ""
+    parts = [f"{m.get('id')} OPEN since {str(m.get('opened_at', ''))[:10]}{held} "
+             f"(ra_ideas.py register --round {m.get('id')})"
+             for m in list_rounds(workspace) if m.get("status") == "OPEN"]
+    hyp, state = ctx["hyp"], ctx["state"]
+    if hyp and hyp not in (state.get("idea_source") or {}) and ctx["kind"] == "lab":
+        parts.append(f"{hyp} has no idea round (ra_ideas.py open ...)")
+    return _clip("[RA IDEAS] " + " | ".join(parts), 240) if parts else ""
+
+
 def _board_full(workspace: Path, ctx: Dict[str, Any]) -> str:
     hyp, sr, comp = ctx["hyp"], ctx["sr"], ctx["comp"]
     out: List[str] = ["=" * 30 + " RA LAB BOARD " + "=" * 30]
     out.append(f"AIM          : {board_aim(workspace) or 'not written - first line of research/VISION_AND_MISSION.md'}")
+    out.extend(_compass_lines(workspace, ctx, False))
     if sr and rule_has_numbers(sr):
         lower = _lower(sr)
         out.append(
@@ -1582,12 +2044,15 @@ def _board_full(workspace: Path, ctx: Dict[str, Any]) -> str:
     else:
         out.append("  hypothesis : none open")
     dirs = read_directives(workspace)
-    out.append(f"USER SAID    : {len(dirs)} directive(s), verbatim (research/DIRECTIVES.md) - the only rules that are the user's")
+    # No count here or in the summary: a running total pushed every prompt makes the agent feed it.
+    out.append("USER RULES   : " + ("newest lasting rules (all: research/DIRECTIVES.md)" if dirs else "none recorded")
+               + "; what the user says in chat counts too, recorded or not")
     for d in dirs[-5:]:
         src = f" ({_clip(d['source'], 40)})" if d["source"] else ""
         out.append(f"  {d['id']} \"{_clip(d['quote'], 110)}\"{src}")
     out.append(f"AI DECISIONS : {decisions_count(workspace)} in research/DECISIONS.md - reversible suggestions, not law")
     out.append(f"BRICK        : {ctx['brick'] or 'status not written (research/INVENTORY.md section 3)'}")
+    out.extend(_round_lines(workspace, ctx))
     if hyp:
         target = fmt_score((sr or {}).get("target"))
         out.append(f"APPROACHES   : {hyp}, ranked by projection at budget end (target {target}; ?=early, *=stepping stone)")
@@ -1608,6 +2073,8 @@ def _board_full(workspace: Path, ctx: Dict[str, Any]) -> str:
         out.append(f"REVIEWS      : NOT REVIEWED - {', '.join(parts)}; {total} report(s) since the last review")
     else:
         out.append("REVIEWS      : nothing waiting for review")
+    if ctx["round_held"]:
+        out.append(f"  {round_workers_line(workspace, ctx['round_held'])}")
     if ctx["reviews"]:
         last = ctx["reviews"][-1]
         out.append(f"  last review: #{last.get('n')} at {last.get('at')} ({last.get('file')})")
@@ -1639,8 +2106,11 @@ def _board_summary(workspace: Path, ctx: Dict[str, Any]) -> str:
         parts.append(f"LOCKED {ctx['lock'].get('rule')} on {ctx['lock'].get('approach')}")
     if ctx["pending"]:
         parts.append("NOT REVIEWED: " + ", ".join(w for w, _ in ctx["pending"]))
-    parts.append(f"{len(read_directives(workspace))} user directive(s), {decisions_count(workspace)} AI decision(s)")
-    return _clip("[RA BOARD] " + " | ".join(parts), 240) + "\n" + _clip("[RA NEXT] " + _next_decision(ctx), 240)
+    parts.append(f"{decisions_count(workspace)} AI decision(s)")
+    ideas = _ideas_summary(workspace, ctx)
+    compass = "".join(_clip(ln, 240) + "\n" for ln in _compass_lines(workspace, ctx, True))
+    return (_clip("[RA BOARD] " + " | ".join(parts), 240) + "\n" + compass + (ideas + "\n" if ideas else "")
+            + _clip("[RA NEXT] " + _next_decision(ctx), 240))
 
 
 def _board(workspace: Path, mode: str = "full") -> str:
@@ -1651,7 +2121,7 @@ def _board(workspace: Path, mode: str = "full") -> str:
 
 
 def render_board(workspace: Path, mode: str = "full") -> str:
-    """The lab board: "full" (<= ~40 lines) or "summary" (2 lines); "" when research/.ra_state.json doesn't exist."""
+    """The lab board: "full" (<= ~40 lines) or "summary" (2 lines, 3 with an idea note); "" with no RA state."""
     try:
         return _board(workspace, mode)
     except Exception:
@@ -1663,7 +2133,7 @@ def render_board(workspace: Path, mode: str = "full") -> str:
 # ---------------------------------------------------------------------------
 
 INJECTION_DIR = Path(__file__).resolve().parent.parent / "resources" / "injections"
-_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_SLOT_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _QUESTION_RE = re.compile(r"^\s*(\d+)[.)]\s+(.*\S)\s*$")
 _BARE_ANSWERS = {"yes", "no", "ok", "done", "na", "none", "sure", "correct"}
 MIN_ANSWER_CHARS = 12
@@ -1702,7 +2172,7 @@ def load_injection(moment: str) -> Dict[str, Any]:
 def render_injection(moment: str, **facts: Any) -> str:
     """Template body with {name} filled from facts; a missing fact prints {unknown: name}."""
     body = load_injection(moment)["body"]
-    return _PLACEHOLDER_RE.sub(
+    return _SLOT_RE.sub(
         lambda m: str(facts[m.group(1)]) if m.group(1) in facts and facts[m.group(1)] is not None
         else "{unknown: " + m.group(1) + "}",
         body,
@@ -1760,32 +2230,277 @@ def _report_conclusion(text: str) -> str:
     return ""
 
 
+def _graveyard_line(d: Path, state: Dict[str, Any]) -> str:
+    """The facts of one archived hypothesis folder: its best score, verdict and written conclusion."""
+    hyp = d.name.split("__", 1)[0]
+    text = (d / "REPORT.md").read_text(encoding="utf-8-sig", errors="replace")
+    vm = _VERDICT_RE.search(text)
+    verdict = vm.group(1) if vm and vm.group(1) != "PENDING" else "FALSIFIED"
+    found = metric_rule(state, hyp)
+    sr = found[1] if found else None
+    scores: List[Tuple[str, float]] = []
+    for fam, ap in sb_get(state, hyp, create=False)["approaches"].items():
+        scores += [(fam, r["score"]) for r in (ap or {}).get("rounds", []) if r.get("score") is not None]
+    if scores:
+        fam, best = (min if _lower(sr) else max)(scores, key=lambda t: t[1])
+        who, shown = fam, fmt_score(best)
+    else:
+        who, shown = hyp, "no score"
+    return f"{who}: best {shown}, {verdict}, {_report_conclusion(text) or 'no conclusion written'}"
+
+
+def _graveyard_dirs(workspace: Path) -> List[Path]:
+    gdir = Path(workspace).resolve() / "research" / "graveyard"
+    try:
+        return sorted(d for d in gdir.iterdir() if d.is_dir() and (d / "REPORT.md").is_file())
+    except OSError:
+        return []
+
+
 def graveyard_facts(workspace: Path, state: Optional[Dict[str, Any]] = None) -> str:
     """One line per archived hypothesis, from research/graveyard/*/REPORT.md and the scoreboard only."""
-    gdir = Path(workspace).resolve() / "research" / "graveyard"
     state = state if state is not None else (read_state(workspace) or {})
-    lines: List[str] = []
-    try:
-        dirs = sorted(d for d in gdir.iterdir() if d.is_dir() and (d / "REPORT.md").is_file())
-    except OSError:
-        dirs = []
-    for d in dirs:
-        hyp = d.name.split("__", 1)[0]
-        text = (d / "REPORT.md").read_text(encoding="utf-8-sig", errors="replace")
-        vm = _VERDICT_RE.search(text)
-        verdict = vm.group(1) if vm and vm.group(1) != "PENDING" else "FALSIFIED"
-        found = metric_rule(state, hyp)
-        sr = found[1] if found else None
-        scores: List[Tuple[str, float]] = []
-        for fam, ap in sb_get(state, hyp, create=False)["approaches"].items():
-            scores += [(fam, r["score"]) for r in (ap or {}).get("rounds", []) if r.get("score") is not None]
-        if scores:
-            fam, best = (min if _lower(sr) else max)(scores, key=lambda t: t[1])
-            who, shown = fam, fmt_score(best)
-        else:
-            who, shown = hyp, "no score"
-        lines.append(f"{who}: best {shown}, {verdict}, {_report_conclusion(text) or 'no conclusion written'}")
+    lines = [_graveyard_line(d, state) for d in _graveyard_dirs(workspace)]
     return "\n   ".join(lines) if lines else "none yet"
+
+
+def need_history(workspace: Path, state: Dict[str, Any], need_id: str) -> List[str]:
+    """One line per concluded hypothesis that served `need_id`: `H001_x: <graveyard facts>`; PROVEN ones say so."""
+    serving = [h for h, rec in _served(state).items() if need_id in ((rec or {}).get("needs") or [])]
+    lines: List[str] = []
+    for d in _graveyard_dirs(workspace):
+        hyp = d.name.split("__", 1)[0]
+        if hyp in serving:
+            lines.append(f"{hyp}: {_graveyard_line(d, state)}")
+    for hyp in proven_hypotheses(workspace, state):
+        if hyp in serving:
+            concl = _report_conclusion(_read_text(_rdir(workspace) / "hypotheses" / hyp / "REPORT.md"))
+            lines.append(f"{hyp}: PROVEN, {concl or 'no conclusion written'}")
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Presentation: the plain summary of a hypothesis and `ra_gate.py tell`
+# ---------------------------------------------------------------------------
+
+PLAIN_SUMMARY_MIN = 20
+PLAIN_SUMMARY_TEMPLATE = ("<One or two sentences a person outside the project can follow: what this tries, "
+                          "and once concluded, what happened>")
+PLAIN_SUMMARY_LINE = f"- **Plain summary**: {PLAIN_SUMMARY_TEMPLATE}"
+_WHOLE_PLACEHOLDER_RE = re.compile(r"^<[^<>\n]+>$")
+_PLAIN_SUMMARY_RE = re.compile(r"^[ \t]*[-*][ \t]+\*\*Plain summary:?\*\*[ \t]*:?[ \t]*(.*)$", re.MULTILINE)
+
+
+def utf8_console() -> None:
+    """Make stdout/stderr UTF-8 with replacement, so a cp932/cp1252 console never raises on a character."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
+def plain_summary_check(report_text: str) -> Tuple[str, str]:
+    """(status, value) for the `Plain summary` line of a REPORT.md text. Status: `ok`, `short` (under
+    PLAIN_SUMMARY_MIN characters), `placeholder` (the template text or any `<...>` as the whole value) or
+    `no_line` (a report from before the template had the line)."""
+    text = report_text.replace("\r\n", "\n")
+    m = _PLAIN_SUMMARY_RE.search(text)
+    if not m:
+        return "no_line", ""
+    parts = [m.group(1).strip()]
+    for ln in text[m.end():].split("\n")[1:]:  # an indented line under it continues the sentence
+        if not ln.strip() or not ln[0] in " \t" or re.match(r"^\s*[-*+#>|]", ln):
+            break
+        parts.append(ln.strip())
+    value = " ".join(p for p in parts if p).strip()
+    if not value or value == PLAIN_SUMMARY_TEMPLATE or _WHOLE_PLACEHOLDER_RE.match(value):
+        return "placeholder", ""
+    return ("ok" if len(value) >= PLAIN_SUMMARY_MIN else "short"), value
+
+
+def _report_texts(workspace: Path, hyp: str) -> List[str]:
+    """The REPORT.md text of a hypothesis: the live one first, then archived copies (newest folder first)."""
+    if not re.fullmatch(r"[\w-]+", hyp or ""):
+        return []
+    rdir = _rdir(workspace)
+    paths = [rdir / "hypotheses" / hyp / "REPORT.md"]
+    try:
+        graves = sorted((d for d in (rdir / "graveyard").iterdir()
+                         if d.is_dir() and (d.name == hyp or d.name.startswith(hyp + "__"))), reverse=True)
+    except OSError:
+        graves = []
+    paths += [d / "REPORT.md" for d in graves]
+    return [_read_text(p) for p in paths if p.is_file()]
+
+
+def plain_summary(workspace: Path, hyp: str) -> str:
+    """The text of `- **Plain summary**: ...` in a hypothesis's REPORT.md (graveyard copy included); "" when the
+    report or the line is missing, or the line is still the placeholder."""
+    for text in _report_texts(workspace, hyp):
+        status, value = plain_summary_check(text)
+        if status in ("ok", "short"):
+            return value
+    return ""
+
+
+_LAB_LOG_ENDINGS = ("PROVEN", "FALSIFIED", "GRADUATED", "PARKED")
+
+
+def concluded_hypotheses(workspace: Path) -> List[Tuple[str, str]]:
+    """(hypothesis, last verdict) from LAB_LOG.md, oldest first; verdict is PROVEN, FALSIFIED, GRADUATED or PARKED."""
+    last: Dict[str, str] = {}
+    for ln in _read_text(_rdir(workspace) / "LAB_LOG.md").splitlines():
+        cells = [c.strip().strip("`").strip() for c in ln.split("|")]
+        if len(cells) > 6 and cells[5] in _LAB_LOG_ENDINGS and cells[2] not in ("", "-", "INIT"):
+            last.pop(cells[2], None)  # a later row moves it to the end: the order is when it last changed
+            last[cells[2]] = cells[5]
+    return list(last.items())
+
+
+_TELL_WIDTH = 88
+_TELL_HEADINGS = ("THE IDEA", "THE CORE", "WHAT WORKS NOW", "WHAT IS STILL MISSING", "WHAT JUST HAPPENED",
+                  "WHAT IS NEXT", "WHAT I NEED FROM YOU")
+_TELL_STATE_WORDS = {"MISSING": "not there yet", "PARTLY": "partly there", "HAVE": "working"}
+_TELL_VERDICT_WORDS = {"PROVEN": "It worked.", "GRADUATED": "It worked.", "FALSIFIED": "It did not work.",
+                       "PARKED": "It was set aside."}
+_RA_WORDS = r"\bSTAGE_\w+|\bRA_SCORE[=:]?[\w.+-]*"
+_STAGE_WORD_RE = re.compile(r"\b[Ss]tages?\s*\d+\b")
+_CODE_HINT_RE = re.compile(r"research/|\bra_\w+|\.(?:md|py|json|txt)\b")
+_NO_NEXT_STEP = "The next step has not been chosen yet."
+
+
+def _known_ids(workspace: Path, state: Dict[str, Any], needs: List[Dict[str, Any]]) -> List[str]:
+    """Ids that exist in this workspace: hypotheses (full `H003_slug` and bare `H003`), needs, idea rounds."""
+    full = set(_served(state)) | set((state.get("scoreboard") or {}) if isinstance(state.get("scoreboard"), dict) else ())
+    full.add(str(state.get("active_hypothesis") or ""))
+    for key in ("graduations", "parked_hypotheses"):
+        full |= {str(g.get("hypothesis")) for g in state.get(key) or [] if isinstance(g, dict)}
+    full |= {h for h, _ in concluded_hypotheses(workspace)}
+    rdir = _rdir(workspace)
+    for sub in ("hypotheses", "graveyard"):
+        try:
+            full |= {d.name.split("__", 1)[0] for d in (rdir / sub).iterdir() if d.is_dir()}
+        except OSError:
+            pass
+    ids = {h for h in full if re.fullmatch(r"[A-Za-z]+\d+(?:_[\w-]+)?", h)}
+    ids |= {m.group(0) for h in ids for m in [re.match(r"[A-Za-z]+\d+", h)] if m}
+    ids |= {str(r.get("id")) for r in needs if r.get("id")}
+    ids |= {str(m.get("id")) for m in list_rounds(workspace) if m.get("id")}
+    return sorted(ids, key=len, reverse=True)
+
+
+def _plain_ids(text: str, known: Any = ()) -> str:
+    """Copied text without the workspace's own ids (`known`, whole tokens only) and RA's STAGE_/RA_SCORE words;
+    everything else stays as written. Spacing tidied."""
+    alts = [_RA_WORDS] + [r"(?<![\w-])" + re.escape(k) + r"(?!\w)" for k in known]
+    out = re.sub("|".join(alts), "", text)
+    out = re.sub(r"\(\s*[,;:]?\s*\)|\[\s*[,;:]?\s*\]", "", out)
+    out = re.sub(r"\s+([,.;:!?)])", r"\1", out)
+    return " ".join(out.split()).strip(" ,;:")
+
+
+def _plain_next(text: str, known: Any = ()) -> str:
+    """next_decision() is written for the manager: drop its command and path parts; when path-like text
+    remains, keep only what comes before the first colon; stage words go; else say it is not chosen."""
+    out = re.sub(r"\s*\([^()]*\)", lambda m: "" if _CODE_HINT_RE.search(m.group(0)) else m.group(0), text)
+    if _CODE_HINT_RE.search(out):
+        out = out.split(":", 1)[0]
+    if _CODE_HINT_RE.search(out):
+        return _NO_NEXT_STEP
+    out = _plain_ids(_STAGE_WORD_RE.sub("", out), known).rstrip(" .-")
+    if len(re.findall(r"[A-Za-z]{2,}", out)) < 2:
+        return _NO_NEXT_STEP
+    return out[:1].upper() + out[1:] + "."
+
+
+def _need_line(r: Dict[str, Any]) -> str:
+    word = _TELL_STATE_WORDS.get(str(r.get("state")), "")
+    return f"{r['need']}: {word}" if word else str(r["need"])
+
+
+def _tell_wrap(text: str, bracket: str = "") -> List[str]:
+    """`text` wrapped to the tell width (a long word is broken, never allowed past it); the bracket ends the
+    last line, or sits on a line of its own when it does not fit."""
+    lines = textwrap.wrap(" ".join(text.split()), width=_TELL_WIDTH, subsequent_indent="  ",
+                          break_long_words=True, break_on_hyphens=False) or [""]
+    if bracket:
+        if len(lines[-1]) + 1 + len(bracket) <= _TELL_WIDTH:
+            lines[-1] += " " + bracket
+        else:
+            lines += textwrap.wrap(bracket, width=_TELL_WIDTH, initial_indent="  ", subsequent_indent="  ",
+                                   break_long_words=True, break_on_hyphens=False)
+    return lines
+
+
+def _tell_best_score(state: Dict[str, Any], hyp: str) -> str:
+    try:
+        found = metric_rule(state, hyp)
+        best = _best(sb_all_scores(state, hyp), _lower(found[1] if found else None))
+        return "" if best is None else f"score {fmt_score(best)}"
+    except Exception:  # a corrupt scoreboard must not stop `tell`
+        return ""
+
+
+def tell_text(workspace: Path, technical: bool = False) -> str:
+    """The project's state in plain words, for the person whose idea it is; `technical` adds ids, states, scores
+    and paths in square brackets at the end of each line. Only reads; works on any workspace."""
+    workspace = Path(workspace)
+    state = read_state(workspace) or {}
+    needs = read_need_map(workspace)
+    known = [] if technical else _known_ids(workspace, state, needs)
+    clean = (lambda t: t) if technical else (lambda t: _plain_ids(t, known))
+    sections: Dict[str, List[List[str]]] = {h: [] for h in _TELL_HEADINGS}
+
+    def add(head: str, text: str, bracket: str = "") -> None:
+        text = clean(" ".join(str(text).split()))
+        if text:
+            sections[head].append(_tell_wrap(text, f"[{bracket}]" if technical and bracket else ""))
+
+    aim = board_aim(workspace)
+    if aim:
+        add("THE IDEA", aim, "research/VISION_AND_MISSION.md")
+    for r in needs:
+        if r["core"]:
+            add("THE CORE", _need_line(r), f"{r['id']} {r['state']}")
+    for r in needs:
+        if r["state"] == "HAVE":
+            add("WHAT WORKS NOW", r["need"], f"{r['id']} HAVE, {r['where']}")
+    rank = {"PARTLY": 0, "MISSING": 1}
+    for r in sorted((r for r in needs if r["state"] in rank), key=lambda r: (not r["core"], rank[r["state"]])):
+        add("WHAT IS STILL MISSING", _need_line(r), f"{r['id']} {r['state']}")
+    for hyp, verdict in reversed(concluded_hypotheses(workspace)[-3:]):
+        summary, sentence = plain_summary(workspace, hyp), _TELL_VERDICT_WORDS.get(verdict, "")
+        if summary:
+            score = _tell_best_score(state, hyp)
+            add("WHAT JUST HAPPENED", f"{summary} {sentence}", f"{hyp} {verdict}" + (f" {score}" if score else ""))
+    active, stage = state.get("active_hypothesis") or "", str(state.get("current_stage") or "")
+    summary = plain_summary(workspace, active) if active else ""
+    if summary:
+        add("WHAT IS NEXT", summary, f"{active} {stage}")
+    elif not active:
+        nxt = next_decision(workspace)
+        if nxt:
+            add("WHAT IS NEXT", nxt if technical else _plain_next(nxt, known), "next_decision")
+    if active and stage == "STAGE_7_GRADUATION_REVIEW":
+        what = summary or "the finished piece of work"
+        add("WHAT I NEED FROM YOU",
+            f"This worked and waits for your word before it goes into the real project: {what}",
+            f"{active} graduation")
+    try:
+        fails = int(state.get("consecutive_falsifications") or 0)
+    except (TypeError, ValueError):
+        fails = 0
+    if fails >= 5:
+        add("WHAT I NEED FROM YOU",
+            f"{fails} tries in a row did not work. I will not start another until you tell me whether to keep "
+            "going or change direction.", f"{fails} consecutive FALSIFIED")
+    out: List[str] = []
+    for head in _TELL_HEADINGS:
+        if head == "WHAT I NEED FROM YOU" and not sections[head]:
+            continue
+        out += [head] + ([ln for item in sections[head] for ln in item] or ["Nothing yet."]) + [""]
+    return "\n".join(out).rstrip("\n") + "\n"
 
 
 def render_review_meeting(workspace: Path, state: Optional[Dict[str, Any]] = None) -> str:
@@ -2345,7 +3060,7 @@ def _long_path(p: str) -> str:
 
 PROTECTED_NAMES = ("DIRECTIVES.md", "DECISIONS.md", "LAB_LOG.md", "INVARIANTS.md", "VISION_AND_MISSION.md",
                    "AGENT_PERMISSIONS.json", ".ra_state.json")
-PROTECTED_DIRS = ("graveyard", "reviews", ".trash", "answers")
+PROTECTED_DIRS = ("graveyard", "reviews", ".trash", "answers", "ideas")
 
 
 def protected_list() -> str:

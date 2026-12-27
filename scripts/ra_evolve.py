@@ -40,6 +40,7 @@ from ra_common import (  # noqa: E402
     raw_sha256,
     read_state,
     resolve_identity,
+    utf8_console,
 )
 
 # OpenEvolve provider name for each RA harness that can drive it.
@@ -86,14 +87,6 @@ def now_iso() -> str:
 def fail(msg: str, code: int = 2) -> None:
     print(msg, file=sys.stderr)
     sys.exit(code)
-
-
-def _utf8_console() -> None:
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except (AttributeError, ValueError):
-            pass
 
 
 # ---------------------------------------------------------------------------
@@ -472,7 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    _utf8_console()
+    utf8_console()
     args = build_parser().parse_args()
     args.func(args)
 

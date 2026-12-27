@@ -820,18 +820,22 @@ def full_board(ws: Path, reason: Optional[str] = None) -> str:
 
 
 def pending_line(ws: Path) -> str:
-    pending = common().review_pending(ws)
-    if not pending:
-        return ""
-    names = ", ".join(pending)
-    return f"Worker {names} finished — review before anything else ({next_review_file(ws)})."
+    c = common()
+    owed, held = c.reviews_owed(ws)
+    lines = []
+    if owed:
+        names = ", ".join(w for w, _ in owed)
+        lines.append(f"Worker {names} finished — review before anything else ({next_review_file(ws)}).")
+    if held:
+        lines.append(c.round_workers_line(ws, held))
+    return "\n".join(lines)
 
 
 def handover_call(ws: Path, rf: str) -> str:
     """The worker-handover questions for each finished worker whose report has not answered them yet."""
     c = common()
     out = []
-    for w, entry in c.pending_reviews_detail(ws):
+    for w, entry in c.reviews_owed(ws)[0]:
         if c.handover_settled(entry):
             continue
         out.append(
@@ -845,11 +849,15 @@ def handover_call(ws: Path, rf: str) -> str:
 
 def review_call(ws: Path, reason: Optional[str]) -> str:
     """Full board + the handover and review-meeting questions with live facts, for the moment a worker's report lands."""
+    owed, held = common().reviews_owed(ws)
+    if held and not owed:
+        return f"{common().round_workers_line(ws, held)}\n{full_board(ws, reason)}"
     rf = next_review_file(ws)
-    who = ", ".join(common().review_pending(ws)) or "the worker"
+    who = ", ".join(w for w, _ in owed) or "the worker"
     return (
         f"Worker {who} finished — review before anything else. Write {rf}:\n"
-        f"{handover_call(ws, rf)}"
+        + (f"({common().round_workers_line(ws, held)})\n" if held else "")
+        + f"{handover_call(ws, rf)}"
         f"{common().render_review_meeting(ws)}\n"
         f"{REVIEW_QUESTIONS}\n"
         f"then run {gate_cmd()} review --file {rf}\n"
@@ -1070,7 +1078,7 @@ def on_pre_tool(ws: Path, payload: Dict[str, Any]) -> int:
     if not manager_seat(ws, payload):
         return 0
     if tool in ("Agent", "Task"):
-        pending = common().review_pending(ws)
+        pending = [w for w, _ in common().reviews_owed(ws)[0]]  # an OPEN round's workers wait for register
         if pending:
             rf = next_review_file(ws)
             who = ", ".join(pending)

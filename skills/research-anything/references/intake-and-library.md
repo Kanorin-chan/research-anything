@@ -19,6 +19,17 @@ When a user brings a new project idea, algorithm concept, hardware layout, mater
 
 ---
 
+## 1b. The Inventory and Its Need Map (`research/INVENTORY.md`)
+
+Section 0 of `research/INVENTORY.md` is the **need map**: a table of everything the idea needs (a part, function, data or method), each marked `HAVE`, `PARTLY` or `MISSING`, with where it is or what is missing. The **core** needs are marked `CORE`.
+
+- **The core comes from the user's own words**, not from the manager's taste: from `research/DIRECTIVES.md` and `research/VISION_AND_MISSION.md`. The user usually says what matters most during intake, and the manager reads it back from there. Put a directive id (`U-012`) or a quoted line of the vision in the row's `From` cell. A need with none of the user's words behind it is refused as `CORE`.
+- **Do not ask the user to name the core again.** If their words do not hold it, search the records first (Rule B below); the map is built from what they already said.
+- **Support rows** (`for N-01`) are needs that exist so a core need can work.
+- Sections 1 to 3 (what we have, parts triage, the brick) follow it; the brick records whether it runs through the core. Update a row's state whenever a need changes.
+
+---
+
 ## 2. The "Never Ask a Stupid or Repeated Question" Protocol
 
 One of the worst failure modes of AI coding agents is asking the user for information the user already provided earlier, or ignoring reference images/files sitting right in the workspace.

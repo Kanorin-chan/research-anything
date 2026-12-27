@@ -23,7 +23,10 @@ HARNESS_VARS = ("OPENCODE", "OPENCODE_SESSION_ID", "CLAUDECODE", "CLAUDE_CODE_SE
                 "CLAUDE_PROJECT_DIR", "CLAUDE_CONFIG_DIR", "RA_WORKER")
 USER_WORDS = "ok park that one and start the new one"
 FILLED_INVENTORY = (
-    "# Inventory\n## 1. What We Already Have\n| Item | Path | What | Used |\n| :- | :- | :- | :- |\n"
+    "# Inventory\n## 0. What the Idea Needs\n| ID | Need | Kind | Core | State | Where | From |\n"
+    "| :- | :- | :- | :- | :- | :- | :- |\n"
+    "| N-01 | a reply from raw letters | FUNCTION | CORE | MISSING | nothing yet | U-001 |\n"
+    "## 1. What We Already Have\n| Item | Path | What | Used |\n| :- | :- | :- | :- |\n"
     "| v1 code | `F:/v1` | the old body | YES |\n"
     "## 2. Parts Triage\n| Part | K/U | Solution | Evidence |\n| :- | :- | :- | :- |\n"
     "| hearing | UNKNOWN | none yet | - |\n"
@@ -73,8 +76,24 @@ def edit_state(ws, fn):
     p.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
+def fill_plain_summary(ws, full_id, text="what this one tries, in a sentence a person can follow"):
+    """Put a real `Plain summary` into a hypothesis's report (advance out of Stage 2 and conclude need one).
+    Does nothing when the report is not there (the hypothesis was refused)."""
+    path = ws / "research" / "hypotheses" / full_id / "REPORT.md"
+    if path.is_file():
+        body = path.read_bytes().decode("utf-8")  # bytes: LF stays LF
+        path.write_bytes(body.replace(rc.PLAIN_SUMMARY_TEMPLATE, text).encode("utf-8"))
+
+
 def new_hyp(ws, env, tmp_path, hid, *extra):
-    return gate(ws, env, tmp_path, "new-hypothesis", "--id", hid, "--slug", f"s{hid.lower()}", *extra)
+    # `init` makes a lab: a hypothesis there starts from an idea round or the user's words.
+    # Writes a valid need map when the lab has none: a test that wants a lab without a map must not use this.
+    if rc.need_map_problems(ws):  # a lab needs its need map before a hypothesis (N-01 is the CORE row)
+        write_inventory(ws, "RUNS (2026-12-06, python run.py, replies)")
+    result = gate(ws, env, tmp_path, "new-hypothesis", "--id", hid, "--slug", f"s{hid.lower()}",
+                  "--user-idea", "the user wants this part tried on the real data", "--serves", "N-01", *extra)
+    fill_plain_summary(ws, f"{hid.upper()}_s{hid.lower()}")
+    return result
 
 
 def falsify(ws, env, tmp_path):
@@ -83,6 +102,10 @@ def falsify(ws, env, tmp_path):
 
 
 def write_inventory(ws, status):
+    dpath = ws / "research" / "DIRECTIVES.md"  # the need map's CORE row cites U-001
+    if not dpath.exists() or "## U-001" not in dpath.read_text(encoding="utf-8"):
+        with dpath.open("a", encoding="utf-8") as f:
+            f.write("\n## U-001\n> answer from raw letters\n- **Source**: chat\n")
     (ws / "research" / "INVENTORY.md").write_text(FILLED_INVENTORY.format(status=status), encoding="utf-8")
 
 

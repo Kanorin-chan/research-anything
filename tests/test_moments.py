@@ -230,7 +230,8 @@ def test_advance_stage2_to_3_prints_before_build(tmp_path):
     (ws / "research" / "WORKFLOW_MAP.md").write_text("# Map\nfilled in\n", encoding="utf-8")
     rep = ws / "research" / "hypotheses" / "H001" / "REPORT.md"
     rep.parent.mkdir(parents=True, exist_ok=True)
-    rep.write_text("# H001\n## 3. Option Sweep\nfilled in\n", encoding="utf-8")
+    rep.write_text("# H001\n\n- **Plain summary**: a real sentence a person can follow\n## 3. Option Sweep\nfilled in\n",
+                   encoding="utf-8")
     code, out, err = run(GATE, ["advance", "--workspace", str(ws)], env, tmp_path)
     assert code == 0, out + err
     assert "# Before build" in out and "`H001`" in out

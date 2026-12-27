@@ -43,6 +43,8 @@ ALL_SKILLS = (
     "ra-grilling",
     "ra-domain-modeling",
     "ra-evolve",
+    "ra-brainstorm",
+    "ra-critical-thinking",
 )
 
 OPENCODE_SNIPPET = """# RA (Research Anything) Composable Suite for OpenCode

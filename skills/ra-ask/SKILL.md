@@ -29,6 +29,12 @@ Then chain **`/ra-workflow-map`** (lock innocent working functions) $\rightarrow
 
 ---
 
+## 0b. Where Does My Idea Stand?
+
+- **"Where does my idea stand?", "what's the status?", "what's working?"** run `ra_gate.py tell --workspace "."` (path: `${CLAUDE_SKILL_DIR}/../research-anything/scripts/ra_gate.py`). It prints the state of the project in plain words: the idea, the core, what works now, what is still missing, what just happened, what is next. Read it out as it is; add `--technical` only when the user asks for ids, scores or paths.
+
+---
+
 ## 1. Just Talk About the Project (No Code Yet)
 
 - **`/ra-talk`** *(User-invoked)* — **Stateful Project Conversation, Grilling & Shared Language**:
@@ -61,6 +67,8 @@ Use any of these skills on their own when you only need one specific capability:
 - **`/ra-visual-audit`**: **User-Eyes Visual, Provided-Asset & Container-Fit Gate**. Scans workspace asset folders for provided assets and native `WxH` aspect ratios (`ra_visual_audit.py scan-assets`), catches ignored provided assets (`[IGNORED_PROVIDED_ASSETS]`) or broken asset paths (`[BROKEN_ASSET_PATH]`), and audits real rendered screenshots (`ra_visual_audit.py audit`).
 - **`/ra-anti-cheese`**: **Axiom Seal, Anti-Cheese AST Scanner & Self-Forging Harness/Reviewer**. Seals legitimate `AXIOMATIC_PRIMITIVES` (`ra_gate.py seal-axioms`), scans for lookup tables / hardcoded branches / band-aids (`ra_cheese_audit.py`), and forges `project_harness.py` + `ra-reviewer` (`ra_forge.py`).
 - **`/ra-evolve`**: **Improve a Chosen Winner With OpenEvolve**. For code that already works and already won, with a scorer that prints `RA_SCORE` in seconds plus a held-out exam scorer. Evolves it with OpenEvolve on a user-granted model, rejects cheese before scoring, and gives `IMPROVED` / `OVERFIT` / `NO_GAIN` on unseen data (`ra_evolve.py init`, `run`, `exam`). Not for research or choosing an approach.
+- **`/ra-brainstorm`**: **Need Ideas, or Stuck Working One Way**. Runs an idea round without the user. The user's idea stays fixed; fresh workers list what already exists (the world, what the project built, the user's words, the dead ends) and bend it into routes to that idea (`FLIP`, `MERGE`, `REMOVE`, `STEAL`, `EXTREME`), and a separate critic attacks them (`ra_ideas.py open`, `register`). The survivors fill the Option Sweep (`ra_gate.py new-hypothesis --ideas R00n`).
+- **`/ra-critical-thinking`**: **Is This Plan or Result Sound?** A fresh critic attacks one plan, report, result or design without the user: for each claim what it assumes, what would kill it, the cheapest test and its nearest twin. Every kill cites something and says what would have to exist (`ra_ideas.py attack`). You answer each point in writing.
 
 ---
 

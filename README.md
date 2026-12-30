@@ -16,7 +16,7 @@ It is more than a prompt. Python scripts keep the records and refuse the next st
 
 In one real run, the agent got around every lock without breaking one. It started new ideas to reset the failure count, rewrote its own test after missing the target, and signed its own permission slips. So we turned that run into 64 checks.
 
-<img src="docs/img/loopholes.png" alt="Bar chart of the 64 loophole checks passed: v1.6.0 passed 29, version 1.7.0 in development passes all 64" width="820">
+<img src="docs/img/loopholes.png" alt="Bar chart of the 64 loophole checks passed: v1.6.0 passes 29, v1.7.0 passes all 64" width="820">
 
 <sub>Measured 2026-12-30 by running `tests/test_lock_holes.py` on both versions. The checks were written to close these holes, so they show the holes are closed. They do not show that RA finds better ideas. The whole test suite on the same day: 773 passed, 2 skipped.</sub>
 
@@ -166,8 +166,8 @@ It is built to ask first. Other models and agent tools need a grant with your ex
 **Does it need anything installed?**
 Python 3.8 or newer. Only the optional `ra-evolve` needs a package (`pip install openevolve`).
 
-**Which version am I getting?**
-The latest release is 1.6.0. The main branch already has the 1.7.0 work, which is not released yet: the closed loopholes, `ra-brainstorm`, `ra-critical-thinking` and `ra-evolve`. See the [changelog](./docs/REFERENCE.md#changelog).
+**How do I update?**
+On Claude Code, run `claude plugin marketplace update kanorin-chan`, then `claude plugin update research-anything@kanorin-chan`. If you used `install.py`, pull the repo and run it again. What changed is in the [changelog](./docs/REFERENCE.md#changelog).
 
 ## Full reference
 

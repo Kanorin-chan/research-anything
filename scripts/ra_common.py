@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 HASH_ALGO = "ra_common.v1"
-RA_VERSION = "1.6.0"
+RA_VERSION = "1.7.0"
 
 PYTHON_SUFFIXES = {".py", ".pyw", ".pyi"}
 # Block = lines indented under the declaration (plus a closing `end`).

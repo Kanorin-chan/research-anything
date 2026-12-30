@@ -14,7 +14,7 @@ description: >-
   novel mechanisms or building R&D projects where standard boilerplate fails.
 metadata:
   short_name: RA
-  version: "1.6.0"
+  version: "1.7.0"
 hooks:
   SessionStart:
     - hooks:

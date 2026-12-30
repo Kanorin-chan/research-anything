@@ -517,7 +517,7 @@ def test_m1_allow_agent_no_false_warning_and_records_grantor(tmp_path):
 
 
 def test_m2_state_version_from_one_constant(tmp_path, ws):
-    assert rc.RA_VERSION == "1.6.0"
+    assert rc.RA_VERSION == "1.7.0"
     assert json.loads((ws / "research" / ".ra_state.json").read_text(encoding="utf-8"))["version"] == rc.RA_VERSION
     assert '"1.5.0"' not in (ROOT / "scripts" / "ra_gate.py").read_text(encoding="utf-8")
 

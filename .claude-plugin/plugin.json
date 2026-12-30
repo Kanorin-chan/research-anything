@@ -1,6 +1,6 @@
 {
   "name": "research-anything",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "Stops AI agents from retrying the same broken idea. 14 skills for R&D, debugging and new ideas: failures are written down, stuck approaches get locked, and results are checked on unseen data.",
   "author": {
     "name": "Kanorin-chan",

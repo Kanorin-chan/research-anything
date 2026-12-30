@@ -325,7 +325,7 @@ CATALOGUE = ("opencode run", "claude --resume", "codex exec", "invoke_subagent",
 
 
 def doc_files():
-    files = [ROOT / "README.md", ROOT / "SKILL.md"]
+    files = [ROOT / "README.md", ROOT / "SKILL.md", ROOT / "docs" / "REFERENCE.md"]
     files += sorted((ROOT / "skills").glob("ra-*/SKILL.md"))
     files += sorted((ROOT / "references").glob("*.md"))
     return files
@@ -664,8 +664,8 @@ def test_opencode_rules_deny(cmd):
 ])
 def test_readme_opencode_gaps_are_accurate(cmd, effect):
     assert oc_effect(ra_forge.build_opencode_rules([]), cmd) == effect, cmd
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "What the OpenCode rules do not cover" in readme
+    for doc in ("README.md", "docs/REFERENCE.md"):
+        assert "What the OpenCode rules do not cover" in (ROOT / doc).read_text(encoding="utf-8")
 
 
 def test_opencode_named_patterns_present():

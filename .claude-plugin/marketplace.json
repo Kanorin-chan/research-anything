@@ -9,7 +9,7 @@
     {
       "name": "research-anything",
       "source": "./",
-      "description": "RA (Research Anything) v1.6.0 — Composable Super-Skill Suite: full 8-stage R&D (/research-anything), project conversation & grilling (/ra-talk), systemic root-cause debugging (/ra-systemic-debug), multi-hop workflow mapping (/ra-workflow-map), /fork context controller (/ra-context-fork), real .log watchdog (/ra-log-verify), and visual/provided-asset gate (/ra-visual-audit).",
+      "description": "Stops AI agents from retrying the same broken idea. 14 skills for R&D, debugging and new ideas: failures are written down, stuck approaches get locked, and results are checked on unseen data.",
       "category": "engineering",
       "keywords": [
         "research-anything",

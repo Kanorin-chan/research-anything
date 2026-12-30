@@ -77,7 +77,7 @@ def test_nothing_tells_the_agent_that_only_recorded_words_count(tmp_path):
 def test_docs_say_what_a_directive_is():
     skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
     assert "lasting rules" in skill and "Record the user's directives verbatim" not in skill
-    for doc in ("SKILL.md", "README.md"):
+    for doc in ("SKILL.md", "README.md", "docs/REFERENCE.md"):
         text = (ROOT / doc).read_text(encoding="utf-8")
         for line in text.splitlines():
             assert "directive --" not in line or "--rule" in line, line[:120]

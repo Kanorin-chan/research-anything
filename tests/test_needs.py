@@ -541,7 +541,7 @@ def test_docs_carry_the_map_compass_and_tell():
     assert "--wall" in brain
     assert "ra_gate.py tell" in (ROOT / "skills" / "ra-ask" / "SKILL.md").read_text(encoding="utf-8")
     assert "section 0" in (ROOT / "references" / "intake-and-library.md").read_text(encoding="utf-8").lower()
-    for p in ("SKILL.md", "README.md"):
+    for p in ("SKILL.md", "README.md", "docs/REFERENCE.md"):
         assert b"\r\n" not in (ROOT / p).read_bytes()
 
 
